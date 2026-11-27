@@ -1,4 +1,5 @@
 mod address_balances;
+mod anchoring;
 mod base;
 mod catalog;
 mod dex;
@@ -40,6 +41,7 @@ pub fn derived_objects() -> impl DoubleEndedIterator<Item = &'static ClickHouseO
         .chain(token_transfer_stats::OBJECTS.iter())
         .chain(address_balances::OBJECTS.iter())
         .chain(dex::OBJECTS.iter())
+        .chain(anchoring::OBJECTS.iter())
 }
 
 /// Tables and views that the public `/query` HTTP surface may reference.
@@ -140,6 +142,12 @@ mod tests {
     }
 
     #[test]
+    fn anchoring_events_are_registered_for_public_query() {
+        assert!(is_public_query_table("anchoring_events"));
+        assert_eq!(block_column("anchoring_events"), Some("block_num"));
+    }
+
+    #[test]
     fn materialized_views_are_known_but_not_public_query_tables() {
         for mv in [
             "token_transfers_mv",
@@ -148,6 +156,7 @@ mod tests {
             "dex_pairs_mv",
             "dex_orders_mv",
             "dex_fills_mv",
+            "anchoring_events_mv",
         ] {
             assert!(!is_public_query_table(mv), "{mv} should not be public");
             assert!(is_known_table(mv), "{mv} should be known to the sink");
