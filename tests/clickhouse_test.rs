@@ -1765,6 +1765,95 @@ async fn test_sink_token_transfers_decodes_transfers_and_reorgs() {
 
 #[tokio::test]
 #[serial(clickhouse)]
+async fn test_sink_anchoring_events_decodes_caller_and_ids() {
+    use alloy::primitives::Address;
+    use alloy::sol_types::SolValue;
+
+    let Some((sink, ch)) = setup_sink().await else {
+        return;
+    };
+
+    let caller = "0x0123456789abcdef0123456789abcdef01234567";
+    // Every byte differs and the top bit is set, so a wrong offset, byte order or sign shows.
+    let (registry, record) = (0xfedc_ba98_7654_3210_u64, 0x8123_4567_89ab_cdef_u64);
+    let text = String::from("text");
+    let of_record = (registry, record, 1u64, text.clone()).abi_encode_params();
+    let of_role = (registry, text.clone(), Address::ZERO, text.clone()).abi_encode_params();
+    // Each event, its data and the record it names: 0 where data word1 is a string's offset.
+    let events = [
+        (
+            "AddRegistry(address indexed caller, uint64 registryId, string name)",
+            (registry, text).abi_encode_params(),
+            0,
+        ),
+        (
+            "AddRecord(address indexed caller, uint64 registryId, uint64 recordId, uint64 index, string checksum)",
+            of_record.clone(),
+            record,
+        ),
+        (
+            "UpdateRecordStatus(address indexed caller, uint64 registryId, uint64 recordId, uint64 index, string status)",
+            of_record,
+            record,
+        ),
+        (
+            "GrantRole(address indexed caller, uint64 registryId, string checksum, address account, string role)",
+            of_role.clone(),
+            0,
+        ),
+        (
+            "RevokeRole(address indexed caller, uint64 registryId, string checksum, address account, string role)",
+            of_role,
+            0,
+        ),
+    ]
+    .map(|(signature, data, record)| (EventSignature::parse(signature).unwrap(), data, record));
+
+    let mut logs: Vec<LogRow> = events
+        .iter()
+        .zip(1..)
+        .map(|((event, data, _), block_num)| LogRow {
+            address: hex::decode("0000000000000000000000000000000000000a00").unwrap(),
+            selector: Some(event.topic0.to_vec()),
+            topic0: Some(event.topic0.to_vec()),
+            topic1: Some(padded_topic_address(caller)),
+            topic2: None,
+            data: data.clone(),
+            ..make_log(block_num, 0)
+        })
+        .collect();
+    // Neither another contract's AddRecord nor another event of this contract is listed.
+    logs.push(LogRow {
+        block_num: 6,
+        address: vec![0xda; 20],
+        ..logs[1].clone()
+    });
+    logs.push(LogRow {
+        block_num: 7,
+        selector: Some(vec![0xdd; 32]),
+        ..logs[1].clone()
+    });
+    sink.write_logs(&logs).await.expect("write_logs failed");
+
+    let result = ch
+        .query_json(
+            "SELECT event, caller, toString(registryId) AS registryId, toString(recordId) AS recordId
+             FROM anchoring_events ORDER BY block_num",
+        )
+        .await
+        .expect("anchoring_events query failed");
+    let rows = result["data"].as_array().unwrap();
+    assert_eq!(rows.len(), events.len());
+    for (row, (event, _, record)) in rows.iter().zip(&events) {
+        assert_eq!(row["event"], event.name);
+        assert_eq!(row["caller"], caller);
+        assert_eq!(row["registryId"], registry.to_string());
+        assert_eq!(row["recordId"], record.to_string());
+    }
+}
+
+#[tokio::test]
+#[serial(clickhouse)]
 async fn test_api_recipient_query_executes() {
     let Some((sink, ch)) = setup_sink().await else {
         return;
