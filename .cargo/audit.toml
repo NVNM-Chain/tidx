@@ -1,0 +1,10 @@
+# cargo-audit configuration. Every ignore needs a reason and a revisit condition.
+[advisories]
+ignore = [
+    # crypto-bigint 0.5.5: timing variability in constant-time ops.
+    # Pulled in only via alloy-signer -> k256 0.13 -> elliptic-curve 0.13; even the
+    # latest alloy-signer (2.6.1) still requires k256 ^0.13, so no fix is reachable.
+    # tidx is a read-only indexer and never signs, so the side channel is not exposed.
+    # Revisit when alloy moves to k256/elliptic-curve 0.14.
+    "RUSTSEC-2026-0387",
+]
