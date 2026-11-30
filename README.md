@@ -706,6 +706,7 @@ For self-hosted multi-replica ClickHouse (coordinated by Keeper/ZooKeeper), set 
 | [`address_balances`](#address_balances) | Current positive balance per `(holder, token)`. |
 | [`address_balances_snapshot`](#address_balances_snapshot) | Pre-aggregated `address_balances`, refreshed on a schedule. |
 | [`address_holder_deltas`](#address_holder_deltas) | Holder-first mirror of `token_holder_deltas`. |
+| [`anchoring_events`](#anchoring_events) | Decoded NVNM anchoring events, ordered by registry. |
 | [`dex_fills`](#dex_fills) | Decoded stablecoin-DEX `OrderFilled` events. |
 | [`dex_ohlc_1m`](#dex_ohlc_1m) | 1-minute OHLC candles per pair, refreshed on a schedule. |
 | [`dex_orders`](#dex_orders) | Decoded stablecoin-DEX `OrderPlaced` events. |
@@ -787,6 +788,35 @@ Same deltas as `token_holder_deltas` but ordered `(holder, token, block_num, …
 | `leg` | `Int8` | `+1` for credit, `-1` for debit |
 | `balance_delta` | `Int256` | Signed delta applied to `(holder, token)` |
 
+#### anchoring_events
+
+> [!NOTE]
+> Materialized view over `logs`, kept in sync on reorg.
+
+`AddRecord`, `AddRegistry`, `GrantRole`, `RevokeRole` and `UpdateRecordStatus` from NVNM's anchoring contract at `0x0000000000000000000000000000000000000a00`, ordered by `(registryId, block_num, log_idx)`: one registry's events are a sort-key seek instead of a `signature=` scan. Strings (checksum, name, role, status) stay in `logs`.
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `block_num` | `Int64` | Block number |
+| `block_timestamp` | `DateTime64(3, 'UTC')` | Block timestamp |
+| `tx_idx` | `Int32` | Transaction index |
+| `log_idx` | `Int32` | Log index |
+| `tx_hash` | `String` | Transaction hash |
+| `event` | `LowCardinality(String)` | Event name |
+| `caller` | `String` | `caller` (indexed) |
+| `registryId` | `UInt64` | Registry id |
+| `recordId` | `UInt64` | Record id; `0` for `AddRegistry`, `GrantRole` and `RevokeRole` |
+
+```bash
+curl -G "https://indexer.nvnm.testnet.nvnmchain.io/query" \
+  --data-urlencode "chainId=787223" \
+  --data-urlencode "engine=clickhouse" \
+  --data-urlencode "sql=SELECT event, recordId, caller, tx_hash, block_num
+    FROM anchoring_events
+    WHERE registryId = 3348
+    ORDER BY block_num DESC, log_idx DESC
+    LIMIT 25"
+```
 
 #### dex_pairs
 
