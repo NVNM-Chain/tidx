@@ -604,6 +604,22 @@ async fn handle_query_once(
         }
     };
 
+    // ClickHouse directly for OLAP queries
+    let olap = match route {
+        crate::query::QueryRoute::ClickHouse => Some(
+            state
+                .get_clickhouse(Some(params.chain_id))
+                .await
+                .ok_or_else(|| {
+                    ApiError::BadRequest(format!(
+                        "ClickHouse not configured for chain_id: {}",
+                        params.chain_id
+                    ))
+                })?,
+        ),
+        _ => None,
+    };
+
     // After the checks above, so a request they refuse never waits for a permit.
     let Ok(Ok(_permit)) =
         tokio::time::timeout(QUERY_PERMIT_WAIT, state.query_permits.acquire()).await
@@ -613,17 +629,7 @@ async fn handle_query_once(
 
     let result = match route {
         crate::query::QueryRoute::ClickHouse => {
-            // ClickHouse directly for OLAP queries
-            let clickhouse = state
-                .get_clickhouse(Some(params.chain_id))
-                .await
-                .ok_or_else(|| {
-                    ApiError::BadRequest(format!(
-                        "ClickHouse not configured for chain_id: {}",
-                        params.chain_id
-                    ))
-                })?;
-
+            let clickhouse = olap.expect("looked up above");
             crate::service::execute_query_clickhouse(&clickhouse, &params.sql, &sigs, &options)
                 .await
                 .map_err(|e| ApiError::QueryError(e.to_string()))?
@@ -1212,6 +1218,8 @@ mod tests {
             "chain_id=1",
             "sql=SELECT%201&chain_id=2",
             "sql=SELECT%201&chain_id=1&engine=nope",
+            // Chain 1 has no ClickHouse.
+            "sql=SELECT%201&chain_id=1&engine=clickhouse",
         ] {
             let response = get(refused).await.unwrap().unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{refused}");
