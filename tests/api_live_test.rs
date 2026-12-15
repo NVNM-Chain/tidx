@@ -15,6 +15,7 @@ use common::testdb::TestDb;
 use serial_test::serial;
 use tidx::api::{self, inject_block_filter};
 use tidx::broadcast::{BlockUpdate, Broadcaster};
+use tidx::config::HttpConfig;
 use tidx::service::{PostgresQuery, QueryOptions};
 
 fn make_pools(pool: tidx::db::Pool) -> (HashMap<u64, tidx::db::Pool>, u64) {
@@ -498,6 +499,152 @@ async fn test_query_live_streams_each_new_block() {
     );
 }
 
+fn live_test_block(num: i64, now: chrono::DateTime<chrono::Utc>) -> tidx::types::BlockRow {
+    tidx::types::BlockRow {
+        num,
+        hash: vec![num as u8; 32],
+        parent_hash: vec![0; 32],
+        timestamp: now,
+        timestamp_ms: now.timestamp_millis(),
+        gas_limit: 1,
+        gas_used: 1,
+        miner: vec![0; 20],
+        extra_data: None,
+        consensus_proposer: None,
+    }
+}
+
+/// The stream continues from the head of its own chain: neither another
+/// chain's sync_state row nor the backfill pointer (`synced_num`) moves it.
+#[tokio::test]
+#[serial(db)]
+async fn test_query_live_continues_from_the_chains_head() {
+    let db = TestDb::empty().await;
+    db.truncate_all().await;
+    let now = chrono::Utc::now();
+    let blocks: Vec<_> = (1..=2).map(|num| live_test_block(num, now)).collect();
+    tidx::sync::writer::write_blocks(&db.pool, &blocks)
+        .await
+        .unwrap();
+    for state in [
+        // Another chain, listed first, far ahead.
+        tidx::types::SyncState {
+            chain_id: 0,
+            synced_num: 1_000,
+            tip_num: 1_000,
+            ..Default::default()
+        },
+        // This chain: head at block 2, backfill pointer ahead of it.
+        tidx::types::SyncState {
+            chain_id: 1,
+            synced_num: 100,
+            tip_num: 2,
+            ..Default::default()
+        },
+    ] {
+        tidx::sync::writer::save_sync_state(&db.pool, &state)
+            .await
+            .unwrap();
+    }
+
+    let broadcaster = Arc::new(Broadcaster::new());
+    let (pools, chain_id) = make_pools(db.pool.clone());
+    let mut app = make_test_service(pools, chain_id, broadcaster.clone()).await;
+    let response = app
+        .call(
+            Request::builder()
+                .method("GET")
+                .uri("/query?sql=SELECT%20num%20FROM%20blocks%20ORDER%20BY%20num&chainId=1&live=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut events = String::new();
+    let mut wait_for_results = async |count: usize| {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while events.matches("event: result").count() < count {
+                let chunk = futures::StreamExt::next(&mut body).await.unwrap().unwrap();
+                events.push_str(std::str::from_utf8(&chunk).unwrap());
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected {count} results, got: {events}"));
+        events.clone()
+    };
+    wait_for_results(1).await;
+
+    // Block 3 lands after the initial result and is announced.
+    tidx::sync::writer::write_blocks(&db.pool, &[live_test_block(3, now)])
+        .await
+        .unwrap();
+    broadcaster.send(BlockUpdate {
+        chain_id: 1,
+        block_num: 3,
+        block_hash: String::new(),
+        tx_count: 0,
+        log_count: 0,
+        timestamp: now.timestamp(),
+    });
+    let events = wait_for_results(2).await;
+
+    assert!(!events.contains("event: lagged"), "{events}");
+    let rows: Vec<serde_json::Value> = events
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str::<serde_json::Value>(data).unwrap()["rows"].clone())
+        .collect();
+    assert_eq!(
+        rows,
+        vec![serde_json::json!([[1], [2]]), serde_json::json!([[3]])]
+    );
+}
+
+#[tokio::test]
+#[serial(db)]
+async fn live_query_ends_after_one_block_query_preparation_error() {
+    let db = TestDb::empty().await;
+    db.truncate_all().await;
+    let broadcaster = Arc::new(Broadcaster::new());
+    let (pools, chain_id) = make_pools(db.pool.clone());
+    let mut app = make_test_service(pools, chain_id, broadcaster.clone()).await;
+    // The query is within the size limit as sent. Printing it back with the block
+    // filter adds a space after every comma, which puts the block query past it.
+    let list = vec!["1"; 30_000].join(",");
+    let response = app
+        .call(
+            Request::builder()
+                .uri(format!(
+                    "/query?sql=SELECT%20num%20FROM%20blocks%20WHERE%20num%20IN({list})&chainId=1&live=true"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    broadcaster.send(BlockUpdate {
+        chain_id,
+        block_num: 2,
+        block_hash: String::new(),
+        tx_count: 0,
+        log_count: 0,
+        timestamp: 0,
+    });
+    let body = tokio::time::timeout(
+        Duration::from_secs(5),
+        axum::body::to_bytes(response.into_body(), 8192),
+    )
+    .await
+    .expect("stream must end")
+    .unwrap();
+    let events = std::str::from_utf8(&body).unwrap();
+    assert_eq!(events.matches("event: result").count(), 1, "{events}");
+    assert_eq!(events.matches("event: error").count(), 1, "{events}");
+    assert!(events.contains("Query too large"), "{events}");
+}
+
 #[test]
 fn test_live_block_query_matches_literal_block_filter() {
     // The block number is bound as $1 instead of spliced in, so the rewritten
@@ -598,5 +745,132 @@ fn test_inject_block_filter_where_keyword_in_string_literal() {
     assert!(
         filtered.contains("'WHERE clause test'"),
         "should preserve string literal"
+    );
+}
+
+/// Create a test service with a custom HttpConfig.
+async fn make_test_service_with_config(
+    pools: HashMap<u64, tidx::db::Pool>,
+    chain_id: u64,
+    broadcaster: Arc<Broadcaster>,
+    http_config: &HttpConfig,
+) -> impl Service<Request<Body>, Response = axum::response::Response, Error = std::convert::Infallible>
+{
+    let mut svc: IntoMakeServiceWithConnectInfo<Router, SocketAddr> =
+        api::router_with_options(pools, chain_id, broadcaster, HashMap::new(), http_config)
+            .unwrap()
+            .into_make_service_with_connect_info::<SocketAddr>();
+    svc.call(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[serial(db)]
+async fn test_live_stream_closes_after_idle_timeout() {
+    let db = TestDb::new().await;
+    let broadcaster = Arc::new(Broadcaster::new());
+    let (pools, chain_id) = make_pools(db.pool.clone());
+
+    let http_config = HttpConfig {
+        live_idle_timeout_secs: 1,
+        ..Default::default()
+    };
+    let mut app =
+        make_test_service_with_config(pools, chain_id, broadcaster.clone(), &http_config).await;
+
+    let response = app
+        .call(
+            Request::builder()
+                .method("GET")
+                .uri("/query?sql=SELECT%20num%20FROM%20blocks%20LIMIT%201&chainId=1&live=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Don't send any block updates — the idle timeout should close the stream
+    let body = tokio::time::timeout(
+        Duration::from_secs(10),
+        axum::body::to_bytes(response.into_body(), usize::MAX),
+    )
+    .await
+    .expect("stream should close within idle timeout")
+    .unwrap();
+
+    let body_str = std::str::from_utf8(&body).unwrap();
+    assert!(
+        body_str.contains("event: result"),
+        "should have initial result: {body_str}"
+    );
+    assert!(
+        body_str.contains("Stream idle timeout"),
+        "should close with idle timeout error: {body_str}"
+    );
+}
+
+#[tokio::test]
+#[serial(db)]
+async fn test_live_stream_closes_after_max_duration() {
+    let db = TestDb::new().await;
+    let broadcaster = Arc::new(Broadcaster::new());
+    let (pools, chain_id) = make_pools(db.pool.clone());
+
+    let http_config = HttpConfig {
+        live_idle_timeout_secs: 60,
+        live_max_duration_secs: 1,
+        ..Default::default()
+    };
+    let mut app =
+        make_test_service_with_config(pools, chain_id, broadcaster.clone(), &http_config).await;
+
+    let response = app
+        .call(
+            Request::builder()
+                .method("GET")
+                .uri("/query?sql=SELECT%20num%20FROM%20blocks%20LIMIT%201&chainId=1&live=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Keep sending block updates so idle timeout doesn't fire first
+    let bc = broadcaster.clone();
+    let sender = tokio::spawn(async move {
+        let mut num = 1u64;
+        loop {
+            bc.send(BlockUpdate {
+                chain_id: 1,
+                block_num: num,
+                block_hash: String::new(),
+                tx_count: 0,
+                log_count: 0,
+                timestamp: 0,
+            });
+            num += 1;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+
+    let body = tokio::time::timeout(
+        Duration::from_secs(10),
+        axum::body::to_bytes(response.into_body(), usize::MAX),
+    )
+    .await
+    .expect("stream should close within max duration")
+    .unwrap();
+
+    sender.abort();
+
+    let body_str = std::str::from_utf8(&body).unwrap();
+    assert!(
+        body_str.contains("Stream duration limit reached"),
+        "should close with duration limit error: {body_str}"
     );
 }

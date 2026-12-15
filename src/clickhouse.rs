@@ -7,10 +7,12 @@
 //! queries go to the primary instance and automatically fail over
 //! to secondary instances if the primary is unavailable.
 
+mod wide_integers;
+
 use anyhow::{Result, anyhow};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::config::ClickHouseConfig;
 use crate::query::{
@@ -155,6 +157,12 @@ impl ClickHouseEngine {
         self.execute_prepared_query(&sql, None).await
     }
 
+    /// Execute SQL exactly as given, without timestamp-literal conversion or
+    /// event CTEs: for statements wrapping a body that is already prepared.
+    pub async fn execute_prepared(&self, sql: &str) -> Result<QueryResult> {
+        self.execute_prepared_query(sql, None).await
+    }
+
     /// Execute a public user query after applying signature rewrites, SQL
     /// validation, caller-provided timeout limits, and the per-query memory
     /// cap.
@@ -211,7 +219,7 @@ impl ClickHouseEngine {
     }
 
     fn prepare_query(sql: &str, signatures: &[&str]) -> Result<String> {
-        let sql = convert_timestamp_literals_clickhouse(sql);
+        let sql = convert_timestamp_literals_clickhouse(sql, signatures);
         apply_event_signature_ctes_clickhouse(&sql, signatures)
     }
 
@@ -419,7 +427,13 @@ impl ClickHouseEngine {
 
         if !resp.status().is_success() {
             let error_text = read_limited_response(resp).await.unwrap_or_default();
-            return Err(anyhow!("ClickHouse query failed: {error_text}"));
+            // Debug-formatted: the body is the server's text and may hold
+            // line breaks or control characters.
+            debug!(error = ?error_text, database = %self.database, "ClickHouse query failed");
+            return Err(anyhow!(
+                "ClickHouse query failed: {}",
+                sanitize_server_error(&error_text)
+            ));
         }
 
         let json_response = read_limited_response(resp).await?;
@@ -435,7 +449,10 @@ impl ClickHouseEngine {
             });
         }
 
-        let mut result = parse_query_response(&json_response)?;
+        let mut result = crate::query::query_cpu_task("ClickHouse response decoding", move || {
+            parse_query_response(&json_response)
+        })
+        .await??;
         result.query_time_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
         Ok(result)
     }
@@ -473,9 +490,50 @@ fn timeout_error(timeout: std::time::Duration) -> anyhow::Error {
     )
 }
 
+/// ClickHouse's error text for a failed query, without the server version it
+/// appends and sanitized like PostgreSQL error messages.
+///
+/// Only the head of the body is scanned: the result keeps 500 bytes anyway,
+/// and a failed query's body can be megabytes. The error code name at the end
+/// (such as `(TIMEOUT_EXCEEDED)`) is kept even when the message is cut, since
+/// clients classify errors by it.
+fn sanitize_server_error(text: &str) -> String {
+    const HEAD: usize = 4096;
+    let text = text.trim();
+    let code = {
+        let mut start = text.len().saturating_sub(256);
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        regex_lite::Regex::new(r"\(([A-Z][A-Z0-9_]{2,})\)\s*(\(version [^()]*(\([^()]*\))?\))?$")
+            .ok()
+            .and_then(|re| re.captures(&text[start..]))
+            .map(|c| c[1].to_string())
+    };
+    let mut end = text.len().min(HEAD);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = &text[..end];
+    let head = regex_lite::Regex::new(r"\s*\(version [^()]*(\([^()]*\))?\)")
+        .map(|re| re.replace_all(head, "").into_owned())
+        .unwrap_or_else(|_| head.to_string());
+    let mut sanitized = crate::service::sanitize_db_error(&head);
+    if let Some(code) = code {
+        let code = format!("({code})");
+        if !sanitized.trim_end().ends_with(&code) {
+            sanitized.push(' ');
+            sanitized.push_str(&code);
+        }
+    }
+    sanitized
+}
+
 /// Wrap a reqwest send failure, keeping the typed source so
-/// [`is_connection_error`] can classify it precisely.
+/// [`is_connection_error`] can classify it precisely. The request URL (host,
+/// port, database and settings) is left out of the message.
 fn send_error(e: reqwest::Error, timeout: Option<std::time::Duration>) -> anyhow::Error {
+    let e = e.without_url();
     let msg = if e.is_timeout() {
         match timeout {
             Some(t) => format!("ClickHouse request timed out after {}ms", t.as_millis()),
@@ -507,8 +565,9 @@ struct ColumnMeta {
 /// order, so cells are kept as parsed instead of being looked up by name.
 #[doc(hidden)]
 pub fn parse_query_response(body: &str) -> Result<QueryResult> {
-    let response: CompactResponse = serde_json::from_str(body)
+    let mut response: CompactResponse = serde_json::from_str(body)
         .map_err(|e| anyhow!("Failed to parse ClickHouse JSON response: {e}"))?;
+    wide_integers::restore(body, &mut response)?;
     let (columns, column_types) = response
         .meta
         .into_iter()
@@ -571,6 +630,31 @@ pub struct QueryResult {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sanitize_server_error_keeps_code_of_long_messages() {
+        let body = format!(
+            "Code: 159. DB::Exception: Timeout exceeded: {} (TIMEOUT_EXCEEDED) (version 24.8.1.1 (official build))",
+            "x".repeat(20_000)
+        );
+        let out = sanitize_server_error(&body);
+        assert!(out.len() < 600, "{}", out.len());
+        assert!(out.ends_with("(TIMEOUT_EXCEEDED)"), "{out}");
+        assert!(!out.contains("version"), "{out}");
+
+        let short = "Code: 62. DB::Exception: Syntax error (SYNTAX_ERROR) (version 24.8.1.1 (official build))";
+        assert_eq!(
+            sanitize_server_error(short),
+            "Code: 62. DB::Exception: Syntax error (SYNTAX_ERROR)"
+        );
+
+        let echoed = format!(
+            "Code: 159. DB::Exception: (TIMEOUT_EXCEEDED) {} (TIMEOUT_EXCEEDED) (version 24.8.1.1 (official build))",
+            "x".repeat(20_000)
+        );
+        let out = sanitize_server_error(&echoed);
+        assert!(out.ends_with("(TIMEOUT_EXCEEDED)"), "{out}");
+    }
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -609,6 +693,22 @@ mod tests {
         read_request(&mut stream).await;
         stream.write_all(&response).await.unwrap();
         stream.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn test_sanitize_server_error_drops_version_and_paths() {
+        let text = "Code: 47. DB::Exception: Unknown expression identifier `nope`. \
+                    (UNKNOWN_IDENTIFIER) (version 26.11.8.18 (official build))\n";
+        assert_eq!(
+            sanitize_server_error(text),
+            "Code: 47. DB::Exception: Unknown expression identifier `nope`. (UNKNOWN_IDENTIFIER)"
+        );
+        let text = "Code: 107. DB::Exception: File /var/lib/clickhouse/x.bin doesn't exist. \
+                    (FILE_DOESNT_EXIST) (version 24.8.4.13)";
+        assert_eq!(
+            sanitize_server_error(text),
+            "Code: 107. DB::Exception: File [path] doesn't exist. (FILE_DOESNT_EXIST)"
+        );
     }
 
     #[test]
