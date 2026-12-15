@@ -22,7 +22,6 @@ use axum::{
 use chrono::Utc;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
-use tower::limit::GlobalConcurrencyLimitLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
@@ -49,6 +48,8 @@ pub type SharedClickHouseConfigs = Arc<RwLock<HashMap<u64, ChainClickHouseConfig
 pub type SharedTrustedCidrs = Arc<StdRwLock<Vec<(IpAddr, u8)>>>;
 const MAX_CONCURRENT_API_QUERIES: usize = 32;
 const MAX_LIVE_CONNECTIONS: usize = 20;
+/// How long a one-shot query waits for a permit before it is refused.
+const QUERY_PERMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Per-process API limits, from `[http]`.
 #[derive(Clone, Copy, Debug)]
@@ -294,12 +295,7 @@ fn build_router(state: AppState, mode: ApiMode) -> Router<()> {
         .route("/status", get(handle_status));
 
     if mode != ApiMode::Sync {
-        router = router.route(
-            "/query",
-            get(handle_query).layer(GlobalConcurrencyLimitLayer::with_semaphore(
-                state.query_permits.clone(),
-            )),
-        );
+        router = router.route("/query", get(handle_query));
     }
 
     router = match mode {
@@ -608,6 +604,13 @@ async fn handle_query_once(
         }
     };
 
+    // After the checks above, so a request they refuse never waits for a permit.
+    let Ok(Ok(_permit)) =
+        tokio::time::timeout(QUERY_PERMIT_WAIT, state.query_permits.acquire()).await
+    else {
+        return Err(ApiError::Overloaded);
+    };
+
     let result = match route {
         crate::query::QueryRoute::ClickHouse => {
             // ClickHouse directly for OLAP queries
@@ -825,10 +828,6 @@ async fn handle_query_live(
 }
 
 /// Runs one statement of a live stream under an API query permit.
-///
-/// The route's concurrency limit is released as soon as the SSE response
-/// starts, so each statement the stream runs afterwards takes a permit from
-/// the same budget for as long as it executes.
 async fn execute_live_query(
     permits: &Semaphore,
     pool: &Pool,
@@ -946,6 +945,8 @@ pub enum ApiError {
     Internal(String),
     Forbidden(String),
     NotFound(String),
+    /// No query permit freed within [`QUERY_PERMIT_WAIT`].
+    Overloaded,
 }
 
 impl std::fmt::Display for ApiError {
@@ -957,6 +958,7 @@ impl std::fmt::Display for ApiError {
             ApiError::Internal(msg) => write!(f, "{msg}"),
             ApiError::Forbidden(msg) => write!(f, "{msg}"),
             ApiError::NotFound(msg) => write!(f, "{msg}"),
+            ApiError::Overloaded => write!(f, "Too many queries"),
         }
     }
 }
@@ -970,6 +972,10 @@ impl IntoResponse for ApiError {
             ApiError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
             ApiError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
+            ApiError::Overloaded => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Too many queries".to_string(),
+            ),
         };
 
         let body = serde_json::json!({
@@ -1153,5 +1159,71 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(String::from_utf8_lossy(&event).starts_with("event: error"));
+    }
+
+    /// Chain 1 with `permits` query permits. Nothing listens on port 1, so a
+    /// PostgreSQL statement that starts fails at once.
+    fn state_with_permits(permits: Arc<Semaphore>) -> AppState {
+        let mut config = deadpool_postgres::Config::new();
+        config.url = Some("postgres://tidx@127.0.0.1:1/tidx".to_string());
+        let pool = config
+            .create_pool(
+                Some(deadpool_postgres::Runtime::Tokio1),
+                tokio_postgres::NoTls,
+            )
+            .unwrap();
+        AppState {
+            pools: Arc::new(RwLock::new(HashMap::from([(1, pool)]))),
+            default_chain_id: 1,
+            broadcaster: Arc::new(Broadcaster::new()),
+            clickhouse_configs: Arc::new(RwLock::new(HashMap::new())),
+            clickhouse_engines: Arc::new(RwLock::new(HashMap::new())),
+            trusted_cidrs: Arc::new(std::sync::RwLock::new(Vec::new())),
+            query_permits: permits,
+            max_live_connections: MAX_LIVE_CONNECTIONS,
+        }
+    }
+
+    /// Serves `state` and returns the base URL.
+    async fn serve(state: AppState) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, build_router(state, ApiMode::Full))
+                .await
+                .unwrap();
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn test_query_waits_a_second_for_a_permit_after_its_checks() {
+        let permits = Arc::new(Semaphore::new(0));
+        let url = serve(state_with_permits(permits.clone())).await;
+        let get = |query: &str| {
+            let response = reqwest::get(format!("{url}/query?{query}"));
+            tokio::time::timeout(Duration::from_secs(5), response)
+        };
+        let query = "sql=SELECT%20num%20FROM%20blocks&chain_id=1";
+
+        // No permit is free, yet a request that fails a check is refused for that.
+        for refused in [
+            "chain_id=1",
+            "sql=SELECT%201&chain_id=2",
+            "sql=SELECT%201&chain_id=1&engine=nope",
+        ] {
+            let response = get(refused).await.unwrap().unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{refused}");
+        }
+
+        let start = std::time::Instant::now();
+        let response = get(query).await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(start.elapsed() >= QUERY_PERMIT_WAIT);
+
+        // With a permit the statement runs, and fails on the unreachable database.
+        permits.add_permits(1);
+        let response = get(query).await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 }
