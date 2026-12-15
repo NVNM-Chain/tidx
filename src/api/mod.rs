@@ -992,6 +992,7 @@ mod tests {
     use super::*;
     use futures::StreamExt;
     use std::time::Duration;
+    use tokio::io::AsyncReadExt;
 
     #[test]
     fn test_parse_cidrs() {
@@ -1225,5 +1226,39 @@ mod tests {
         permits.add_permits(1);
         let response = get(query).await.unwrap().unwrap();
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn test_clickhouse_connection_closes_when_the_caller_leaves() {
+        // Stands in for ClickHouse, and never answers.
+        let clickhouse = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = crate::config::ClickHouseConfig {
+            enabled: true,
+            url: format!("http://{}", clickhouse.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let state = state_with_permits(Arc::new(Semaphore::new(1)));
+        let engine = ClickHouseEngine::new(&config, 1).unwrap();
+        state
+            .clickhouse_engines
+            .write()
+            .await
+            .insert(1, Arc::new(engine));
+        let url = serve(state).await;
+
+        // The query's own deadline is far off, so only the caller ends it.
+        let caller = tokio::spawn(reqwest::get(format!(
+            "{url}/query?sql=SELECT%20num%20FROM%20blocks&chain_id=1&engine=clickhouse&timeout_ms=30000"
+        )));
+        let (mut query, _) = tokio::time::timeout(Duration::from_secs(5), clickhouse.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        caller.abort();
+        let mut buf = [0; 4096];
+        let closed = async { while query.read(&mut buf).await.is_ok_and(|read| read > 0) {} };
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .unwrap();
     }
 }
