@@ -292,7 +292,7 @@ These optional settings tune the API per process. They default to tidx's previou
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `http.max_concurrent_queries` | 32 | API statements that may run at once in one process |
+| `http.max_concurrent_queries` | 32 | API statements that may run at once in one process; a one-shot query that finds none free for a second gets a `503` |
 | `http.max_live_connections` | 20 | Live query streams one process accepts |
 | `chains.postgres.api_pool_size` | 16 | Connections in the API's own pool (`api_url` and `serve`) |
 | `chains.postgres.api_pool_wait_ms` | none | `serve` only: fail a request that waits this long for a connection |

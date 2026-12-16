@@ -203,6 +203,9 @@ impl ClickHouseEngine {
         // The memory cap goes last so no caller setting can override it.
         let max_memory_usage = MAX_USER_QUERY_MEMORY_BYTES.to_string();
         let mut settings = settings.to_vec();
+        // ClickHouse stops a query whose caller has left only if it is read-only.
+        settings.push(("readonly", "2"));
+        settings.push(("cancel_http_readonly_queries_on_client_close", "1"));
         settings.push(("max_memory_usage", &max_memory_usage));
         self.execute_prepared_query_with_settings(&sql, Some(timeout_ms), &settings)
             .await
@@ -1122,12 +1125,15 @@ mod tests {
         engine.query(sql, &[]).await.unwrap();
 
         let base = "/?database=tidx_4217&default_format=JSONCompact&max_result_bytes=10485760&result_overflow_mode=throw&union_default_mode=DISTINCT";
+        let read_only = "readonly=2&cancel_http_readonly_queries_on_client_close=1";
         let cap = format!("max_memory_usage={MAX_USER_QUERY_MEMORY_BYTES}");
         assert_eq!(
             server.await.unwrap(),
             [
-                format!("{base}&max_execution_time=2&{cap}"),
-                format!("{base}&max_execution_time=2&date_time_output_format=iso&{cap}"),
+                format!("{base}&max_execution_time=2&{read_only}&{cap}"),
+                format!(
+                    "{base}&max_execution_time=2&date_time_output_format=iso&{read_only}&{cap}"
+                ),
                 base.to_string(),
             ]
         );
