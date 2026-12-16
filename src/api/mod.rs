@@ -644,54 +644,59 @@ async fn handle_query_once(
     };
 
     // After the checks above, so a request they refuse never waits for a permit.
-    let Ok(Ok(_permit)) =
-        tokio::time::timeout(QUERY_PERMIT_WAIT, state.query_permits.acquire()).await
+    let permits = state.query_permits.clone();
+    let Ok(Ok(permit)) = tokio::time::timeout(QUERY_PERMIT_WAIT, permits.acquire_owned()).await
     else {
         return Err(ApiError::Overloaded);
     };
 
-    let result = match route {
-        crate::query::QueryRoute::ClickHouse => {
-            let clickhouse = olap.expect("looked up above");
-            crate::service::execute_query_clickhouse(&clickhouse, &params.sql, &sigs, &options)
-                .await
-                .map_err(|e| ApiError::QueryError(e.to_string()))?
-        }
-        crate::query::QueryRoute::Tiered => {
-            // Split hot/cold at the prune boundary when possible; otherwise
-            // PostgreSQL over tiered.* views (hot PG window + ClickHouse archive).
-            let clickhouse = state.get_clickhouse(Some(params.chain_id)).await;
-            crate::service::execute_query_tiered(
-                &pool,
-                clickhouse.as_deref(),
-                params.chain_id,
-                &params.sql,
-                &sigs,
-                &options,
-            )
-            .await
-            .map_err(map_pg_err)?
-        }
-        crate::query::QueryRoute::PostgresViaClickHouse => {
-            // PostgreSQL over the ch.* pg_clickhouse foreign tables: full
-            // ClickHouse archive, no hot PostgreSQL arm.
-            crate::service::execute_query_postgres_via_clickhouse(
-                &pool,
-                &params.sql,
-                &sigs,
-                &options,
-            )
-            .await
-            .map_err(map_pg_err)?
-        }
-        crate::query::QueryRoute::Postgres => {
-            crate::service::execute_query_postgres(&pool, &params.sql, &sigs, &options)
+    let query = async {
+        let result = match route {
+            crate::query::QueryRoute::ClickHouse => {
+                let clickhouse = olap.expect("looked up above");
+                crate::service::execute_query_clickhouse(&clickhouse, &params.sql, &sigs, &options)
+                    .await
+                    .map_err(|e| ApiError::QueryError(e.to_string()))?
+            }
+            crate::query::QueryRoute::Tiered => {
+                // Split hot/cold at the prune boundary when possible; otherwise
+                // PostgreSQL over tiered.* views (hot PG window + ClickHouse archive).
+                let clickhouse = state.get_clickhouse(Some(params.chain_id)).await;
+                crate::service::execute_query_tiered(
+                    &pool,
+                    clickhouse.as_deref(),
+                    params.chain_id,
+                    &params.sql,
+                    &sigs,
+                    &options,
+                )
                 .await
                 .map_err(map_pg_err)?
-        }
+            }
+            crate::query::QueryRoute::PostgresViaClickHouse => {
+                // PostgreSQL over the ch.* pg_clickhouse foreign tables: full
+                // ClickHouse archive, no hot PostgreSQL arm.
+                crate::service::execute_query_postgres_via_clickhouse(
+                    &pool,
+                    &params.sql,
+                    &sigs,
+                    &options,
+                )
+                .await
+                .map_err(map_pg_err)?
+            }
+            crate::query::QueryRoute::Postgres => {
+                crate::service::execute_query_postgres(&pool, &params.sql, &sigs, &options)
+                    .await
+                    .map_err(map_pg_err)?
+            }
+        };
+        Ok(Json(QueryResponse { result, ok: true }))
     };
-
-    Ok(Json(QueryResponse { result, ok: true }))
+    // A query whose caller has left keeps its permit until it ends.
+    crate::service::QUERY_PERMIT
+        .scope(Arc::new(permit), query)
+        .await
 }
 
 type SseStream = std::pin::Pin<Box<dyn Stream<Item = Result<SseEvent, Infallible>> + Send>>;
@@ -915,27 +920,35 @@ async fn handle_query_live(
 
 /// Runs one statement of a live stream under an API query permit.
 async fn execute_live_query(
-    permits: &Semaphore,
+    permits: &Arc<Semaphore>,
     pool: &Pool,
     sql: &str,
     signatures: &[&str],
     options: &QueryOptions,
 ) -> AnyhowResult<QueryResult> {
-    let _permit = permits.acquire().await?;
-    crate::service::execute_query_postgres(pool, sql, signatures, options).await
+    let permit = Arc::new(permits.clone().acquire_owned().await?);
+    crate::service::QUERY_PERMIT
+        .scope(
+            permit,
+            crate::service::execute_query_postgres(pool, sql, signatures, options),
+        )
+        .await
 }
 
 /// Runs a prepared block query under the same API query permit budget.
 async fn execute_live_block_query(
-    permits: &Semaphore,
+    permits: &Arc<Semaphore>,
     pool: &Pool,
     query: &PostgresQuery,
     block_num: i64,
     options: &QueryOptions,
 ) -> AnyhowResult<QueryResult> {
-    let _permit = permits.acquire().await?;
-    query
-        .execute(pool, &[(&block_num, Type::INT8)], options)
+    let permit = Arc::new(permits.clone().acquire_owned().await?);
+    crate::service::QUERY_PERMIT
+        .scope(
+            permit,
+            query.execute(pool, &[(&block_num, Type::INT8)], options),
+        )
         .await
 }
 
@@ -1078,7 +1091,6 @@ mod tests {
     use super::*;
     use futures::StreamExt;
     use std::time::Duration;
-    use tokio::io::AsyncReadExt;
 
     #[test]
     fn test_parse_cidrs() {
@@ -1378,7 +1390,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_clickhouse_connection_closes_when_the_caller_leaves() {
+    async fn test_abandoned_clickhouse_query_keeps_its_permit_until_it_ends() {
         // Stands in for ClickHouse, and never answers.
         let clickhouse = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = crate::config::ClickHouseConfig {
@@ -1386,7 +1398,8 @@ mod tests {
             url: format!("http://{}", clickhouse.local_addr().unwrap()),
             ..Default::default()
         };
-        let state = state_with_permits(Arc::new(Semaphore::new(1)));
+        let permits = Arc::new(Semaphore::new(1));
+        let state = state_with_permits(permits.clone());
         let engine = ClickHouseEngine::new(&config, 1).unwrap();
         state
             .clickhouse_engines
@@ -1399,15 +1412,21 @@ mod tests {
         let caller = tokio::spawn(reqwest::get(format!(
             "{url}/query?sql=SELECT%20num%20FROM%20blocks&chain_id=1&engine=clickhouse&timeout_ms=30000"
         )));
-        let (mut query, _) = tokio::time::timeout(Duration::from_secs(5), clickhouse.accept())
+        let (query, _) = tokio::time::timeout(Duration::from_secs(5), clickhouse.accept())
             .await
             .unwrap()
             .unwrap();
         caller.abort();
-        let mut buf = [0; 4096];
-        let closed = async { while query.read(&mut buf).await.is_ok_and(|read| read > 0) {} };
-        tokio::time::timeout(Duration::from_secs(5), closed)
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), permits.acquire())
+                .await
+                .is_err()
+        );
+
+        drop(query);
+        let _permit = tokio::time::timeout(Duration::from_secs(5), permits.acquire())
             .await
+            .unwrap()
             .unwrap();
     }
 }
