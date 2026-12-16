@@ -1,10 +1,12 @@
 pub mod head_poller;
 mod views;
+pub use views::is_valid_view_name;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock as StdRwLock};
+use std::time::Duration;
 
 use tokio::sync::{RwLock, Semaphore};
 
@@ -33,6 +35,9 @@ use crate::query::QueryTag;
 use crate::service::{PostgresQuery, QueryOptions, QueryResult, SyncStatus};
 use tokio_postgres::types::Type;
 
+/// Required on requests that create or delete views.
+pub const ADMIN_MUTATION_HEADER: &str = "x-tidx-admin";
+
 pub type SharedPools = Arc<RwLock<HashMap<u64, Pool>>>;
 pub type SharedClickHouseEngines = Arc<RwLock<HashMap<u64, Arc<ClickHouseEngine>>>>;
 
@@ -58,6 +63,10 @@ pub struct ApiLimits {
     pub max_concurrent_queries: usize,
     /// Live query streams accepted at once.
     pub max_live_connections: usize,
+    /// Idle timeout for live query streams.
+    pub live_idle_timeout: Duration,
+    /// Maximum lifetime for live query streams.
+    pub live_max_duration: Duration,
 }
 
 impl Default for ApiLimits {
@@ -65,6 +74,8 @@ impl Default for ApiLimits {
         Self {
             max_concurrent_queries: MAX_CONCURRENT_API_QUERIES,
             max_live_connections: MAX_LIVE_CONNECTIONS,
+            live_idle_timeout: Duration::from_secs(300),
+            live_max_duration: Duration::from_secs(3600),
         }
     }
 }
@@ -74,6 +85,8 @@ impl From<&HttpConfig> for ApiLimits {
         Self {
             max_concurrent_queries: http.max_concurrent_queries.max(1),
             max_live_connections: http.max_live_connections.max(1),
+            live_idle_timeout: Duration::from_secs(http.live_idle_timeout_secs.max(1)),
+            live_max_duration: Duration::from_secs(http.live_max_duration_secs.max(1)),
         }
     }
 }
@@ -96,6 +109,10 @@ pub struct AppState {
     pub query_permits: Arc<Semaphore>,
     /// Live query streams accepted at once.
     pub max_live_connections: usize,
+    /// Idle timeout for live query streams.
+    pub live_idle_timeout: Duration,
+    /// Maximum lifetime for live query streams.
+    pub live_max_duration: Duration,
 }
 
 impl AppState {
@@ -212,6 +229,8 @@ pub fn router_with_options(
         trusted_cidrs,
         query_permits: Arc::new(Semaphore::new(http_config.max_concurrent_queries.max(1))),
         max_live_connections: http_config.max_live_connections.max(1),
+        live_idle_timeout: Duration::from_secs(http_config.live_idle_timeout_secs.max(1)),
+        live_max_duration: Duration::from_secs(http_config.live_max_duration_secs.max(1)),
     };
 
     Ok(build_router(state, ApiMode::Full))
@@ -271,6 +290,8 @@ pub fn router_shared_with_mode(
         trusted_cidrs,
         query_permits: Arc::new(Semaphore::new(limits.max_concurrent_queries.max(1))),
         max_live_connections: limits.max_live_connections.max(1),
+        live_idle_timeout: limits.live_idle_timeout,
+        live_max_duration: limits.live_max_duration,
     };
 
     build_router(state, mode)
@@ -380,15 +401,16 @@ async fn handle_status(State(state): State<AppState>) -> Result<Json<StatusRespo
 
         // PostgreSQL per-table watermarks (from in-memory atomics, no table scans)
         let (pg_blocks, pg_txs, pg_logs, pg_receipts) =
-            crate::metrics::get_sink_watermarks("postgres");
-        let (pg_bc, pg_tc, pg_lc, pg_rc) = crate::metrics::get_sink_row_counts("postgres");
+            crate::metrics::get_sink_watermarks(chain_id, "postgres");
+        let (pg_bc, pg_tc, pg_lc, pg_rc) =
+            crate::metrics::get_sink_row_counts(chain_id, "postgres");
         if pg_blocks.is_some() || pg_txs.is_some() || pg_logs.is_some() || pg_receipts.is_some() {
             chain.postgres = Some(crate::service::StoreStatus {
                 blocks: pg_blocks,
                 txs: pg_txs,
                 logs: pg_logs,
                 receipts: pg_receipts,
-                rate: crate::metrics::get_sink_block_rate("postgres"),
+                rate: crate::metrics::get_sink_block_rate(chain_id, "postgres"),
                 blocks_count: Some(pg_bc),
                 txs_count: Some(pg_tc),
                 logs_count: Some(pg_lc),
@@ -399,8 +421,9 @@ async fn handle_status(State(state): State<AppState>) -> Result<Json<StatusRespo
         // ClickHouse per-table watermarks (from in-memory atomics, no table scans)
         if ch_configs.get(&chain_id).is_some_and(|c| c.enabled) {
             let (ch_blocks, ch_txs, ch_logs, ch_receipts) =
-                crate::metrics::get_sink_watermarks("clickhouse");
-            let (ch_bc, ch_tc, ch_lc, ch_rc) = crate::metrics::get_sink_row_counts("clickhouse");
+                crate::metrics::get_sink_watermarks(chain_id, "clickhouse");
+            let (ch_bc, ch_tc, ch_lc, ch_rc) =
+                crate::metrics::get_sink_row_counts(chain_id, "clickhouse");
             if ch_blocks.is_some() || ch_txs.is_some() || ch_logs.is_some() || ch_receipts.is_some()
             {
                 chain.clickhouse = Some(crate::service::StoreStatus {
@@ -408,7 +431,7 @@ async fn handle_status(State(state): State<AppState>) -> Result<Json<StatusRespo
                     txs: ch_txs,
                     logs: ch_logs,
                     receipts: ch_receipts,
-                    rate: crate::metrics::get_sink_block_rate("clickhouse"),
+                    rate: crate::metrics::get_sink_block_rate(chain_id, "clickhouse"),
                     blocks_count: Some(ch_bc),
                     txs_count: Some(ch_tc),
                     logs_count: Some(ch_lc),
@@ -621,60 +644,73 @@ async fn handle_query_once(
     };
 
     // After the checks above, so a request they refuse never waits for a permit.
-    let Ok(Ok(_permit)) =
-        tokio::time::timeout(QUERY_PERMIT_WAIT, state.query_permits.acquire()).await
+    let permits = state.query_permits.clone();
+    let Ok(Ok(permit)) = tokio::time::timeout(QUERY_PERMIT_WAIT, permits.acquire_owned()).await
     else {
         return Err(ApiError::Overloaded);
     };
 
-    let result = match route {
-        crate::query::QueryRoute::ClickHouse => {
-            let clickhouse = olap.expect("looked up above");
-            crate::service::execute_query_clickhouse(&clickhouse, &params.sql, &sigs, &options)
-                .await
-                .map_err(|e| ApiError::QueryError(e.to_string()))?
-        }
-        crate::query::QueryRoute::Tiered => {
-            // Split hot/cold at the prune boundary when possible; otherwise
-            // PostgreSQL over tiered.* views (hot PG window + ClickHouse archive).
-            let clickhouse = state.get_clickhouse(Some(params.chain_id)).await;
-            crate::service::execute_query_tiered(
-                &pool,
-                clickhouse.as_deref(),
-                params.chain_id,
-                &params.sql,
-                &sigs,
-                &options,
-            )
-            .await
-            .map_err(map_pg_err)?
-        }
-        crate::query::QueryRoute::PostgresViaClickHouse => {
-            // PostgreSQL over the ch.* pg_clickhouse foreign tables: full
-            // ClickHouse archive, no hot PostgreSQL arm.
-            crate::service::execute_query_postgres_via_clickhouse(
-                &pool,
-                &params.sql,
-                &sigs,
-                &options,
-            )
-            .await
-            .map_err(map_pg_err)?
-        }
-        crate::query::QueryRoute::Postgres => {
-            crate::service::execute_query_postgres(&pool, &params.sql, &sigs, &options)
+    let query = async {
+        let result = match route {
+            crate::query::QueryRoute::ClickHouse => {
+                let clickhouse = olap.expect("looked up above");
+                crate::service::execute_query_clickhouse(&clickhouse, &params.sql, &sigs, &options)
+                    .await
+                    .map_err(|e| ApiError::QueryError(e.to_string()))?
+            }
+            crate::query::QueryRoute::Tiered => {
+                // Split hot/cold at the prune boundary when possible; otherwise
+                // PostgreSQL over tiered.* views (hot PG window + ClickHouse archive).
+                let clickhouse = state.get_clickhouse(Some(params.chain_id)).await;
+                crate::service::execute_query_tiered(
+                    &pool,
+                    clickhouse.as_deref(),
+                    params.chain_id,
+                    &params.sql,
+                    &sigs,
+                    &options,
+                )
                 .await
                 .map_err(map_pg_err)?
-        }
+            }
+            crate::query::QueryRoute::PostgresViaClickHouse => {
+                // PostgreSQL over the ch.* pg_clickhouse foreign tables: full
+                // ClickHouse archive, no hot PostgreSQL arm.
+                crate::service::execute_query_postgres_via_clickhouse(
+                    &pool,
+                    &params.sql,
+                    &sigs,
+                    &options,
+                )
+                .await
+                .map_err(map_pg_err)?
+            }
+            crate::query::QueryRoute::Postgres => {
+                crate::service::execute_query_postgres(&pool, &params.sql, &sigs, &options)
+                    .await
+                    .map_err(map_pg_err)?
+            }
+        };
+        Ok(Json(QueryResponse { result, ok: true }))
     };
-
-    Ok(Json(QueryResponse { result, ok: true }))
+    // A query whose caller has left keeps its permit until it ends.
+    crate::service::QUERY_PERMIT
+        .scope(Arc::new(permit), query)
+        .await
 }
 
 type SseStream = std::pin::Pin<Box<dyn Stream<Item = Result<SseEvent, Infallible>> + Send>>;
 
 /// Maximum blocks to catch up in a single update (prevents query multiplication attack)
 const MAX_CATCHUP_BLOCKS: u64 = 10;
+
+/// Compute an instant `duration` from now, clamping to avoid overflow on
+/// very large configured values.
+fn deadline_from_now(duration: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(duration)
+        .unwrap_or(now + Duration::from_secs(100 * 365 * 24 * 3600))
+}
 
 async fn handle_query_live(
     state: AppState,
@@ -712,14 +748,41 @@ async fn handle_query_live(
         limit: params.limit.clamp(1, crate::query::HARD_LIMIT_MAX),
     };
     let permits = state.query_permits.clone();
+    let idle_timeout = state.live_idle_timeout;
+    let max_duration = state.live_max_duration;
 
     let stream = async_stream::stream! {
-        let mut last_block_num: u64 = 0;
+        // The chain's announced head, read before the initial query: that
+        // query sees every block up to it, and each block announced after it
+        // is queried on its own. Read after the query instead, a block that
+        // arrived meanwhile would be in neither.
+        //
+        // The stream's lifetime starts here, so the head lookup counts
+        // against it too.
+        let max_deadline = deadline_from_now(max_duration);
+        let tip = tokio::time::timeout_at(max_deadline, head_poller::fetch_tip(&pool, params.chain_id)).await;
+        let Ok(tip) = tip else {
+            yield Ok(SseEvent::default()
+                .event("error")
+                .json_data(serde_json::json!({ "ok": false, "error": "Stream duration limit reached" }))
+                .unwrap());
+            return;
+        };
+        let mut last_block_num: u64 = tip.ok().flatten().unwrap_or(0);
         let sigs: Vec<&str> = signatures.iter().map(String::as_str).collect();
         let mut block_query: Option<PostgresQuery> = None;
 
         // Execute initial query (live streaming uses Postgres for realtime data)
-        match tag.clone().scope(execute_live_query(&permits, &pool, &sql, &sigs, &options)).await {
+        let initial = tag.clone().scope(execute_live_query(&permits, &pool, &sql, &sigs, &options));
+        match tokio::time::timeout_at(max_deadline, initial).await {
+            Err(_) => {
+                yield Ok(SseEvent::default()
+                    .event("error")
+                    .json_data(serde_json::json!({ "ok": false, "error": "Stream duration limit reached" }))
+                    .unwrap());
+                return;
+            }
+            Ok(r) => match r {
             Ok(result) => {
                 yield Ok(SseEvent::default()
                     .event("result")
@@ -733,26 +796,28 @@ async fn handle_query_live(
                     .unwrap());
                 return;
             }
-        }
+        }}
 
-        // Get current head block
-        if let Ok(statuses) = crate::service::get_all_status(&pool).await {
-            if let Some(s) = statuses.first() {
-                last_block_num = s.synced_num as u64;
-            }
-        }
+        let mut idle_deadline = deadline_from_now(idle_timeout);
 
         // Stream updates on each new block
         loop {
-            match rx.recv().await {
-                Ok(update) => {
+            let deadline = idle_deadline.min(max_deadline);
+
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok(update)) => {
                     if update.chain_id != params.chain_id {
+                        // Don't reset idle deadline for other chains
                         continue;
                     }
 
                     if update.block_num <= last_block_num {
+                        idle_deadline = deadline_from_now(idle_timeout);
                         continue;
                     }
+
+                    // Reset idle deadline on a matching chain update
+                    idle_deadline = deadline_from_now(idle_timeout);
 
                     let start = last_block_num + 1;
                     let end = update.block_num;
@@ -776,37 +841,45 @@ async fn handle_query_live(
                         // The block number is a parameter, so the query is
                         // rewritten and validated once for the stream.
                         if block_query.is_none() {
-                            let filtered_sql = match inject_block_filter(&sql) {
-                                Ok(s) => s,
-                                Err(e) => {
+                            let prepared = tokio::time::timeout_at(max_deadline, async {
+                                let filtered = inject_block_filter(&sql).map_err(|e| anyhow!(e))?;
+                                PostgresQuery::prepare(&filtered, &sigs, &options).await
+                            }).await;
+                            match prepared {
+                                Err(_) => {
+                                    yield Ok(SseEvent::default()
+                                        .event("error")
+                                        .json_data(serde_json::json!({ "ok": false, "error": "Stream duration limit reached" }))
+                                        .unwrap());
+                                    return;
+                                }
+                                Ok(Ok(query)) => block_query = Some(query),
+                                Ok(Err(e)) => {
                                     yield Ok(SseEvent::default()
                                         .event("error")
                                         .json_data(serde_json::json!({ "ok": false, "error": e.to_string() }))
                                         .unwrap());
                                     return;
                                 }
-                            };
-                            match PostgresQuery::prepare(&filtered_sql, &sigs, &options).await {
-                                Ok(query) => block_query = Some(query),
-                                Err(e) => {
-                                    yield Ok(SseEvent::default()
-                                        .event("error")
-                                        .json_data(serde_json::json!({ "ok": false, "error": e.to_string() }))
-                                        .unwrap());
-                                    continue;
-                                }
                             }
                         }
                         let Some(query) = &block_query else { continue };
-                        let block_query_run = execute_live_block_query(&permits, &pool, query, block_num as i64, &options);
-                        match tag.clone().scope(block_query_run).await {
-                            Ok(result) => {
+                        let block_query_run = tag.clone().scope(execute_live_block_query(&permits, &pool, query, block_num as i64, &options));
+                        match tokio::time::timeout_at(max_deadline, block_query_run).await {
+                            Err(_) => {
+                                yield Ok(SseEvent::default()
+                                    .event("error")
+                                    .json_data(serde_json::json!({ "ok": false, "error": "Stream duration limit reached" }))
+                                    .unwrap());
+                                return;
+                            }
+                            Ok(Ok(result)) => {
                                 yield Ok(SseEvent::default()
                                     .event("result")
                                     .json_data(QueryResponse { result, ok: true })
                                     .unwrap());
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
                                 yield Ok(SseEvent::default()
                                     .event("error")
                                     .json_data(serde_json::json!({ "ok": false, "error": e.to_string() }))
@@ -816,13 +889,25 @@ async fn handle_query_live(
                     }
                     last_block_num = end;
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
                     yield Ok(SseEvent::default()
                         .event("lagged")
                         .json_data(serde_json::json!({ "skipped": n }))
                         .unwrap());
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    break;
+                }
+                Err(_) => {
+                    let msg = if tokio::time::Instant::now() >= max_deadline {
+                        "Stream duration limit reached"
+                    } else {
+                        "Stream idle timeout"
+                    };
+                    yield Ok(SseEvent::default()
+                        .event("error")
+                        .json_data(serde_json::json!({ "ok": false, "error": msg }))
+                        .unwrap());
                     break;
                 }
             }
@@ -835,27 +920,35 @@ async fn handle_query_live(
 
 /// Runs one statement of a live stream under an API query permit.
 async fn execute_live_query(
-    permits: &Semaphore,
+    permits: &Arc<Semaphore>,
     pool: &Pool,
     sql: &str,
     signatures: &[&str],
     options: &QueryOptions,
 ) -> AnyhowResult<QueryResult> {
-    let _permit = permits.acquire().await?;
-    crate::service::execute_query_postgres(pool, sql, signatures, options).await
+    let permit = Arc::new(permits.clone().acquire_owned().await?);
+    crate::service::QUERY_PERMIT
+        .scope(
+            permit,
+            crate::service::execute_query_postgres(pool, sql, signatures, options),
+        )
+        .await
 }
 
 /// Runs a prepared block query under the same API query permit budget.
 async fn execute_live_block_query(
-    permits: &Semaphore,
+    permits: &Arc<Semaphore>,
     pool: &Pool,
     query: &PostgresQuery,
     block_num: i64,
     options: &QueryOptions,
 ) -> AnyhowResult<QueryResult> {
-    let _permit = permits.acquire().await?;
-    query
-        .execute(pool, &[(&block_num, Type::INT8)], options)
+    let permit = Arc::new(permits.clone().acquire_owned().await?);
+    crate::service::QUERY_PERMIT
+        .scope(
+            permit,
+            query.execute(pool, &[(&block_num, Type::INT8)], options),
+        )
         .await
 }
 
@@ -998,7 +1091,6 @@ mod tests {
     use super::*;
     use futures::StreamExt;
     use std::time::Duration;
-    use tokio::io::AsyncReadExt;
 
     #[test]
     fn test_parse_cidrs() {
@@ -1055,6 +1147,8 @@ mod tests {
             trusted_cidrs: Arc::new(std::sync::RwLock::new(Vec::new())),
             query_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_API_QUERIES)),
             max_live_connections: MAX_LIVE_CONNECTIONS,
+            live_idle_timeout: Duration::from_secs(300),
+            live_max_duration: Duration::from_secs(3600),
         };
         assert!(!state.is_trusted_ip(&"127.0.0.1".parse().unwrap()));
     }
@@ -1130,6 +1224,8 @@ mod tests {
             trusted_cidrs: Arc::new(std::sync::RwLock::new(Vec::new())),
             query_permits: Arc::new(Semaphore::new(0)),
             max_live_connections: MAX_LIVE_CONNECTIONS,
+            live_idle_timeout: Duration::from_secs(300),
+            live_max_duration: Duration::from_secs(3600),
         };
         let permits = state.query_permits.clone();
         let params = QueryParams {
@@ -1168,6 +1264,61 @@ mod tests {
         assert!(String::from_utf8_lossy(&event).starts_with("event: error"));
     }
 
+    #[test]
+    fn deadline_from_now_does_not_panic_on_max_duration() {
+        // Very large configured durations must not panic on Instant overflow.
+        let d = deadline_from_now(Duration::from_secs(u64::MAX));
+        assert!(d > tokio::time::Instant::now());
+    }
+
+    #[tokio::test]
+    async fn test_live_stream_with_max_duration_values_does_not_panic() {
+        // AppState with u64::MAX-second timeouts must not panic when a
+        // live stream is opened.
+        let broadcaster = Arc::new(Broadcaster::new());
+        let _receivers: Vec<_> = (0..20).map(|_| broadcaster.subscribe()).collect();
+        let state = AppState {
+            pools: Arc::new(RwLock::new(HashMap::new())),
+            default_chain_id: 1,
+            broadcaster,
+            clickhouse_configs: Arc::new(RwLock::new(HashMap::new())),
+            clickhouse_engines: Arc::new(RwLock::new(HashMap::new())),
+            trusted_cidrs: Arc::new(std::sync::RwLock::new(Vec::new())),
+            query_permits: Arc::new(Semaphore::new(1)),
+            max_live_connections: MAX_LIVE_CONNECTIONS,
+            live_idle_timeout: Duration::from_secs(u64::MAX),
+            live_max_duration: Duration::from_secs(u64::MAX),
+        };
+        // The capacity is full so the stream returns an error event immediately
+        // without reaching the deadline arithmetic; this verifies construction
+        // doesn't panic. The deadline helper is tested separately above.
+        let sse = handle_query_live(
+            state,
+            QueryParams {
+                sql: "SELECT 1".to_string(),
+                chain_id: 1,
+                live: true,
+                timeout_ms: 1_000,
+                limit: 1,
+                engine: None,
+                source: None,
+            },
+            vec![],
+            QueryTag::new("query.live", None, None),
+        )
+        .await;
+        let response = sse.into_response();
+        let body = tokio::time::timeout(
+            Duration::from_secs(1),
+            axum::body::to_bytes(response.into_body(), usize::MAX),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("Live stream capacity reached"), "got: {text}");
+    }
+
     /// Chain 1 with `permits` query permits. Nothing listens on port 1, so a
     /// PostgreSQL statement that starts fails at once.
     fn state_with_permits(permits: Arc<Semaphore>) -> AppState {
@@ -1188,6 +1339,8 @@ mod tests {
             trusted_cidrs: Arc::new(std::sync::RwLock::new(Vec::new())),
             query_permits: permits,
             max_live_connections: MAX_LIVE_CONNECTIONS,
+            live_idle_timeout: Duration::from_secs(300),
+            live_max_duration: Duration::from_secs(3600),
         }
     }
 
@@ -1237,7 +1390,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_clickhouse_connection_closes_when_the_caller_leaves() {
+    async fn test_abandoned_clickhouse_query_keeps_its_permit_until_it_ends() {
         // Stands in for ClickHouse, and never answers.
         let clickhouse = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = crate::config::ClickHouseConfig {
@@ -1245,7 +1398,8 @@ mod tests {
             url: format!("http://{}", clickhouse.local_addr().unwrap()),
             ..Default::default()
         };
-        let state = state_with_permits(Arc::new(Semaphore::new(1)));
+        let permits = Arc::new(Semaphore::new(1));
+        let state = state_with_permits(permits.clone());
         let engine = ClickHouseEngine::new(&config, 1).unwrap();
         state
             .clickhouse_engines
@@ -1258,15 +1412,21 @@ mod tests {
         let caller = tokio::spawn(reqwest::get(format!(
             "{url}/query?sql=SELECT%20num%20FROM%20blocks&chain_id=1&engine=clickhouse&timeout_ms=30000"
         )));
-        let (mut query, _) = tokio::time::timeout(Duration::from_secs(5), clickhouse.accept())
+        let (query, _) = tokio::time::timeout(Duration::from_secs(5), clickhouse.accept())
             .await
             .unwrap()
             .unwrap();
         caller.abort();
-        let mut buf = [0; 4096];
-        let closed = async { while query.read(&mut buf).await.is_ok_and(|read| read > 0) {} };
-        tokio::time::timeout(Duration::from_secs(5), closed)
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), permits.acquire())
+                .await
+                .is_err()
+        );
+
+        drop(query);
+        let _permit = tokio::time::timeout(Duration::from_secs(5), permits.acquire())
             .await
+            .unwrap()
             .unwrap();
     }
 }

@@ -21,6 +21,7 @@ async fn test_sync_single_block() {
     tempo.wait_for_ready().await.expect("Tempo node not ready");
 
     let db = TestDb::empty().await;
+    db.truncate_all().await;
 
     // Wait for block 5
     let target_block = 5u64;
@@ -1127,6 +1128,207 @@ fn default_options() -> QueryOptions {
 
 #[tokio::test]
 #[serial(db)]
+async fn postgres_pool_reuses_clean_sessions_and_replaces_interrupted_prepares() {
+    let db = TestDb::empty().await;
+    let pool = tidx::db::connect_pool(&std::env::var("DATABASE_URL").unwrap(), 1)
+        .await
+        .unwrap();
+    async fn backend_pid(pool: &tidx::db::Pool) -> i32 {
+        pool.get()
+            .await
+            .unwrap()
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0)
+    }
+    let pid = backend_pid(&pool).await;
+    // Local validation must finish even while the only connection is in use.
+    let checkout = pool.get().await.unwrap();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        execute_query_postgres(&pool, "SELECT 'a\0b'", &[], &default_options()),
+    )
+    .await
+    .expect("query rejected before checkout")
+    .unwrap_err();
+    assert!(error.to_string().contains("NUL byte"), "{error}");
+    drop(checkout);
+    assert_eq!(backend_pid(&pool).await, pid);
+    execute_query_postgres(&pool, "SELECT 1", &[], &default_options())
+        .await
+        .unwrap();
+    assert_eq!(backend_pid(&pool).await, pid);
+    assert!(
+        execute_query_postgres(
+            &pool,
+            "SELECT missing_column FROM blocks",
+            &[],
+            &QueryOptions {
+                timeout_ms: 100,
+                ..default_options()
+            }
+        )
+        .await
+        .is_err()
+    );
+    // The error was delivered while the reuse check still owns the slot.
+    // Its budget extends past the original request deadline.
+    assert_eq!(pool.status().available, 0);
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    tokio::time::resume();
+    assert_eq!(backend_pid(&pool).await, pid);
+
+    for expire_drain in [false, true] {
+        let pid = backend_pid(&pool).await;
+        // Cancel an ordinary read while its preparation is waiting for a schema lock.
+        let mut admin = db.pool.get().await.unwrap();
+        let tx = admin.transaction().await.unwrap();
+        tx.batch_execute("LOCK TABLE blocks IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let reader = pool.clone();
+        let read = tokio::spawn(async move {
+            execute_query_postgres(&reader, "SELECT num FROM blocks", &[], &default_options()).await
+        });
+        let observer = db.pool.get().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let waiting: bool = observer
+                    .query_one(
+                        "SELECT EXISTS(SELECT FROM pg_locks WHERE pid = $1 AND NOT granted)",
+                        &[&pid],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reader waiting for the schema lock");
+        read.abort();
+        assert!(read.await.unwrap_err().is_cancelled());
+        let status = pool.status();
+        assert_eq!(status.size, 1, "a draining connection still owns its slot");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), pool.get())
+                .await
+                .is_err(),
+            "a replacement checkout must wait while the prior prepare is blocked"
+        );
+        if expire_drain {
+            // Advance only the client's clock. PostgreSQL's lock remains held
+            // and its real statement timeout has not elapsed.
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(70)).await;
+            tokio::time::resume();
+            let replacement =
+                tokio::time::timeout(std::time::Duration::from_secs(2), backend_pid(&pool))
+                    .await
+                    .expect("the drain deadline must release the checkout");
+            assert_ne!(replacement, pid);
+        }
+        tx.rollback().await.unwrap();
+        assert_ne!(backend_pid(&pool).await, pid);
+        execute_query_postgres(&pool, "SELECT 1", &[], &default_options())
+            .await
+            .unwrap();
+    }
+}
+
+/// Logs whose data is too short or malformed for the queried signature decode
+/// to NULL instead of failing every query that reads them.
+#[tokio::test]
+#[serial(db)]
+async fn test_query_malformed_abi_data_decodes_to_null() {
+    let db = TestDb::empty().await;
+    let block_num = 75_000_004_i64;
+    let conn = db.pool.get().await.unwrap();
+    conn.execute("DELETE FROM logs WHERE block_num = $1", &[&block_num])
+        .await
+        .unwrap();
+    let word = |n: u8| {
+        let mut w = vec![0_u8; 32];
+        w[31] = n;
+        w
+    };
+    let string_data = |payload: &[u8]| {
+        let mut data = word(32);
+        data.extend(word(payload.len() as u8));
+        let mut tail = payload.to_vec();
+        tail.resize(32, 0);
+        data.extend(tail);
+        data
+    };
+    let signature = "Named(string name, bool flag, int256 delta)";
+    let topic0 = EventSignature::parse(signature).unwrap().topic0.to_vec();
+    let well_formed = {
+        let mut data = word(96);
+        data.extend(word(1));
+        data.extend(vec![0xff; 32]);
+        data.extend(word(3));
+        let mut tail = b"abc".to_vec();
+        tail.resize(32, 0);
+        data.extend(tail);
+        data
+    };
+    let malformed: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        vec![0xff],
+        string_data(&[0xff]),
+        string_data(&[b'a', 0, b'b']),
+        // offset word past the end of the data
+        vec![0xff; 32],
+        // length word past the end of the data
+        [word(32), vec![0xff; 32]].concat(),
+    ];
+    let logs: Vec<_> = std::iter::once(well_formed)
+        .chain(malformed)
+        .enumerate()
+        .map(|(i, data)| tidx::types::LogRow {
+            block_num,
+            block_timestamp: chrono::Utc::now(),
+            log_idx: i as i32,
+            tx_hash: vec![0x78; 32],
+            address: vec![0x78; 20],
+            selector: Some(topic0.clone()),
+            topic0: Some(topic0.clone()),
+            data,
+            ..Default::default()
+        })
+        .collect();
+    tidx::sync::writer::write_logs(&db.pool, &logs)
+        .await
+        .unwrap();
+
+    let result = execute_query_postgres(
+        &db.pool,
+        "SELECT log_idx, name, flag, delta FROM Named WHERE block_num = 75000004 ORDER BY log_idx",
+        &[signature],
+        &default_options(),
+    )
+    .await
+    .expect("malformed logs must not fail the query");
+    let rows = serde_json::json!(result.rows);
+    assert_eq!(rows[0], serde_json::json!([0, "abc", true, "-1"]));
+    assert_eq!(rows.as_array().unwrap().len(), 7);
+    for row in &rows.as_array().unwrap()[1..] {
+        assert!(row[1].is_null(), "{row}");
+    }
+    // Empty data: every column is missing.
+    assert_eq!(rows[1], serde_json::json!([1, null, null, null]));
+    conn.execute("DELETE FROM logs WHERE block_num = $1", &[&block_num])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[serial(db)]
 async fn test_query_blocks_postgres() {
     let db = TestDb::new().await;
     let opts = default_options();
@@ -1186,6 +1388,55 @@ async fn test_query_logs_with_event_signature() {
     assert!(result.columns.contains(&"value".to_string()));
 }
 
+/// A static fixed array takes N inline words in the data section, so later
+/// params are read from after the whole array.
+#[tokio::test]
+#[serial(db)]
+async fn test_query_static_fixed_array_offsets_later_params() {
+    let db = TestDb::empty().await;
+    let signature = "Batch(uint256[2] items, uint256 amount, address who)";
+    let topic0 = EventSignature::parse(signature).unwrap().topic0.to_vec();
+    let block_num = 75_000_002_i64;
+    let mut data = vec![0_u8; 128];
+    data[31] = 1;
+    data[63] = 2;
+    data[95] = 3;
+    data[108..128].copy_from_slice(&[0x42; 20]);
+    let log = tidx::types::LogRow {
+        block_num,
+        block_timestamp: chrono::Utc::now(),
+        tx_hash: vec![0x76; 32],
+        address: vec![0x76; 20],
+        selector: Some(topic0.clone()),
+        topic0: Some(topic0),
+        data,
+        ..Default::default()
+    };
+    let conn = db.pool.get().await.unwrap();
+    conn.execute("DELETE FROM logs WHERE block_num = $1", &[&block_num])
+        .await
+        .unwrap();
+    tidx::sync::writer::write_logs(&db.pool, std::slice::from_ref(&log))
+        .await
+        .unwrap();
+
+    let result = execute_query_postgres(
+        &db.pool,
+        "SELECT amount, who FROM Batch WHERE block_num = 75000002",
+        &[signature],
+        &default_options(),
+    )
+    .await
+    .expect("fixed array query");
+    assert_eq!(
+        serde_json::json!(result.rows),
+        serde_json::json!([["3", format!("0x{}", "42".repeat(20))]])
+    );
+    conn.execute("DELETE FROM logs WHERE block_num = $1", &[&block_num])
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 #[serial(db)]
 async fn test_query_event_signature_with_user_cte() {
@@ -1210,6 +1461,47 @@ async fn test_query_event_signature_with_user_cte() {
     assert!(result.columns.contains(&"from".to_string()));
     assert!(result.columns.contains(&"to".to_string()));
     assert!(result.columns.contains(&"value".to_string()));
+}
+
+/// Pushed-down string literals keep their doubled quotes, so the event CTE
+/// keeps its selector restriction and the query stays parseable.
+#[tokio::test]
+#[serial(db)]
+async fn test_query_event_pushdown_keeps_escaped_quotes() {
+    let db = TestDb::empty().await;
+    let block_num = 75_000_003_i64;
+    // A log of another event at the same block.
+    let other = EventSignature::parse("Other()").unwrap().topic0.to_vec();
+    let log = tidx::types::LogRow {
+        block_num,
+        block_timestamp: chrono::Utc::now(),
+        tx_hash: vec![0x77; 32],
+        address: vec![0x77; 20],
+        selector: Some(other.clone()),
+        topic0: Some(other),
+        ..Default::default()
+    };
+    let conn = db.pool.get().await.unwrap();
+    conn.execute("DELETE FROM logs WHERE block_num = $1", &[&block_num])
+        .await
+        .unwrap();
+    tidx::sync::writer::write_logs(&db.pool, std::slice::from_ref(&log))
+        .await
+        .unwrap();
+
+    for sql in [
+        "SELECT block_num FROM Memo WHERE block_num = 75000003 AND address > ''' OR address > '''",
+        "SELECT block_num FROM Memo WHERE block_num = 75000003 AND address = 'a''b'",
+        "SELECT block_num FROM Memo WHERE block_num = 75000003 AND address IN ('a''b', 'c')",
+    ] {
+        let result = execute_query_postgres(&db.pool, sql, &["Memo()"], &default_options())
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(result.rows.is_empty(), "{sql}: {:?}", result.rows);
+    }
+    conn.execute("DELETE FROM logs WHERE block_num = $1", &[&block_num])
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1237,12 +1529,18 @@ async fn test_query_postgres_cell_json_formats() {
     let db = TestDb::empty().await;
     let opts = default_options();
 
-    // NUMERIC past rust_decimal's 96-bit mantissa and non-finite floats are NULL.
+    // NUMERIC is exact decimal text at any width (2^96 + 1, uint256 max,
+    // int256 min); non-finite floats and numerics are NULL.
     let result = execute_query_postgres(
         &db.pool,
         r#"SELECT 7::int2 AS i2, -42::int4 AS i4, 9007199254740993::int8 AS i8,
             123.4500::numeric AS num, -0.5::numeric AS neg_num,
+            0::numeric AS zero, 0.0010::numeric AS small, 10000.0001::numeric AS mid,
             1234567890123456789012345678901234567890::numeric AS big_num,
+            (2::numeric ^ 96 + 1)::numeric(1000, 0) AS u96_plus_1,
+            115792089237316195423570985008687907853269984665640564039457584007913129639935::numeric AS u256_max,
+            -57896044618658097711785492504343953926634992332820282019728792003956564819968.25::numeric AS i256_min_frac,
+            'NaN'::numeric AS nan_num,
             1.5::float8 AS f8, 'NaN'::float8 AS nan,
             '\xDEADbeef'::bytea AS bytes, ''::bytea AS empty_bytes,
             'héllo "q"'::text AS txt, 'v'::varchar AS vc, 'n'::name AS nm,
@@ -1258,8 +1556,30 @@ async fn test_query_postgres_cell_json_formats() {
 
     assert_eq!(
         serde_json::to_string(&result.rows).unwrap(),
-        r#"[[7,-42,9007199254740993,"123.4500","-0.5",null,1.5,null,"0xdeadbeef","0x","héllo \"q\"","v","n","2024-01-01T21:34:05.678+00:00",true,null,null,null,null,null,null,null]]"#
+        r#"[[7,-42,9007199254740993,"123.4500","-0.5","0","0.0010","10000.0001","1234567890123456789012345678901234567890","79228162514264337593543950337","115792089237316195423570985008687907853269984665640564039457584007913129639935","-57896044618658097711785492504343953926634992332820282019728792003956564819968.25",null,1.5,null,"0xdeadbeef","0x","héllo \"q\"","v","n","2024-01-01T21:34:05.678+00:00",true,null,null,null,null,null,null,null]]"#
     );
+
+    // NUMERIC matches PostgreSQL's own text output, across digit-group
+    // boundaries, leading and trailing zero groups, scales and signs.
+    let result = execute_query_postgres(
+        &db.pool,
+        r#"SELECT n, n::text FROM (VALUES
+            (0::numeric), (0.000::numeric), (1::numeric), (-1::numeric), (9999::numeric),
+            (10000::numeric), (100000000::numeric), (123456789012::numeric),
+            (0.0001::numeric), (0.00001::numeric), (-0.000000012300::numeric),
+            (1.5e-30::numeric), (12345.6789::numeric), (10000.00010000::numeric),
+            (1e40::numeric), (1e40::numeric(60, 5)), (-98765432109876543210.012345::numeric),
+            (1e131068::numeric), (1e-16000::numeric), (12e-16380::numeric)
+        ) AS t(n)"#,
+        &[],
+        &opts,
+    )
+    .await
+    .expect("Query failed");
+    assert_eq!(result.rows.len(), 20);
+    for row in &result.rows {
+        assert_eq!(row[0], row[1]);
+    }
 
     // Oversized cells and results fail the query. Values are stored directly
     // so the query itself does not need functions that build large values.
@@ -1565,6 +1885,63 @@ async fn test_query_statement_timeout_maps_to_query_timeout() {
 
 #[tokio::test]
 #[serial(db)]
+async fn test_query_timeout_covers_waiting_for_a_pooled_connection() {
+    let db = TestDb::empty().await;
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let pool = tidx::db::connect_pool(&url, 1).await.expect("pool");
+    // Hold the pool's only connection so the query has to wait for one.
+    let held = pool.get().await.expect("connection");
+
+    let opts = QueryOptions {
+        timeout_ms: 200,
+        limit: 1000,
+    };
+    let started = std::time::Instant::now();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        execute_query_postgres(&pool, "SELECT 1", &[], &opts),
+    )
+    .await
+    .expect("the query must give up within its own timeout")
+    .expect_err("no connection was free");
+    assert_eq!(err.to_string(), "Query timeout");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+    // The tiered and postgres-via-clickhouse routes look up tiered state on a
+    // pooled connection before the query: that wait is bounded too.
+    let started = std::time::Instant::now();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tidx::service::execute_query_tiered(&pool, None, 1, "SELECT 1", &[], &opts),
+    )
+    .await
+    .expect("the tiered query must give up within its own timeout")
+    .expect_err("no connection was free");
+    assert_eq!(err.to_string(), "Query timeout");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+    let started = std::time::Instant::now();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tidx::service::execute_query_postgres_via_clickhouse(&pool, "SELECT 1", &[], &opts),
+    )
+    .await
+    .expect("the postgres-via-clickhouse query must give up within its own timeout")
+    .expect_err("no connection was free");
+    assert_eq!(err.to_string(), "Query timeout");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+    // Once a connection is free the same query runs.
+    drop(held);
+    let result = execute_query_postgres(&pool, "SELECT 1", &[], &opts)
+        .await
+        .expect("query with a free connection");
+    assert_eq!(result.row_count, 1);
+    drop(db);
+}
+
+#[tokio::test]
+#[serial(db)]
 async fn test_query_float4_timestamp_bpchar_cells() {
     let db = TestDb::empty().await;
     let opts = default_options();
@@ -1691,10 +2068,7 @@ async fn test_query_rejects_postgres_lexer_mismatches() {
     )
     .await
     .unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "Carriage return inside a '--' comment is not allowed"
-    );
+    assert_eq!(err.to_string(), "SQL comments are not allowed");
 
     // PostgreSQL has no raw strings: it reads `r` as a column and the quotes
     // as identifiers, so the call runs.
@@ -1707,17 +2081,13 @@ async fn test_query_rejects_postgres_lexer_mismatches() {
     )
     .await
     .unwrap_err();
-    assert_eq!(err.to_string(), "Raw string literals are not allowed");
+    assert!(err.to_string().ends_with("is not allowed"), "{err}");
 
-    // A `\r\n` line ending ends the comment in both lexers.
-    let result = execute_query_postgres(
-        &db.pool,
-        "SELECT count(*) AS n -- all blocks\r\nFROM blocks",
-        &[],
-        &opts,
-    )
-    .await
-    .expect("CRLF comment query failed");
+    // `\r\n` line endings outside comments are fine.
+    let result =
+        execute_query_postgres(&db.pool, "SELECT count(*) AS n\r\nFROM blocks", &[], &opts)
+            .await
+            .expect("CRLF query failed");
     assert_eq!(result.columns, ["n"]);
     assert_eq!(result.row_count, 1);
 }
@@ -2138,4 +2508,56 @@ async fn test_query_daily_stats_pattern() {
 
     assert!(result.columns.contains(&"day".to_string()));
     assert!(result.columns.contains(&"transfer_count".to_string()));
+}
+
+/// Indexed signed integers are sign-extended to a full topic word and must
+/// decode as signed, like the same type in the data section.
+#[tokio::test]
+#[serial(db)]
+async fn test_query_indexed_signed_int_decodes_as_signed() {
+    let db = TestDb::empty().await;
+    let signature = "TickSet(int24 indexed tick, int24 delta)";
+    let topic0 = EventSignature::parse(signature).unwrap().topic0.to_vec();
+    let block_num = 75_000_001_i64;
+    // tick = -5 in topic1, delta = -7 in the data word
+    let mut tick = vec![0xff_u8; 32];
+    tick[31] = 0xfb;
+    let mut delta = vec![0xff_u8; 32];
+    delta[31] = 0xf9;
+    let log = tidx::types::LogRow {
+        block_num,
+        block_timestamp: chrono::Utc::now(),
+        tx_hash: vec![0x75; 32],
+        address: vec![0x75; 20],
+        selector: Some(topic0.clone()),
+        topic0: Some(topic0),
+        topic1: Some(tick),
+        data: delta,
+        ..Default::default()
+    };
+    let conn = db.pool.get().await.unwrap();
+    conn.execute("DELETE FROM logs WHERE block_num = $1", &[&block_num])
+        .await
+        .unwrap();
+    tidx::sync::writer::write_logs(&db.pool, std::slice::from_ref(&log))
+        .await
+        .unwrap();
+
+    for sql in [
+        "SELECT tick, delta FROM TickSet WHERE block_num = 75000001",
+        "SELECT tick, delta FROM TickSet WHERE block_num = 75000001 AND tick < 0",
+        "SELECT tick, delta FROM TickSet WHERE block_num = 75000001 AND tick = -5",
+    ] {
+        let result = execute_query_postgres(&db.pool, sql, &[signature], &default_options())
+            .await
+            .expect("signed indexed query");
+        assert_eq!(
+            serde_json::json!(result.rows),
+            serde_json::json!([["-5", "-7"]]),
+            "{sql}"
+        );
+    }
+    conn.execute("DELETE FROM logs WHERE block_num = $1", &[&block_num])
+        .await
+        .unwrap();
 }

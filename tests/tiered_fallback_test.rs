@@ -194,11 +194,117 @@ fn malformed_abi_string_data() -> Vec<u8> {
     data
 }
 
-/// PostgreSQL decoding errors carry the user-visible query semantics. They
-/// must surface instead of degrading to ClickHouse, which replaces bad UTF-8.
+fn abi_string_data(s: &str) -> Vec<u8> {
+    let padded = s.len().div_ceil(32) * 32;
+    let mut data = vec![0; 64 + padded];
+    data[31] = 32; // offset to the dynamic string payload
+    data[56..64].copy_from_slice(&(s.len() as u64).to_be_bytes());
+    data[64..64 + s.len()].copy_from_slice(s.as_bytes());
+    data
+}
+
+/// A string parameter compared with a '0x…'-shaped literal must match on
+/// both tiers: the hot arm rewrites such literals to bytea escape form.
 #[tokio::test]
 #[serial(db)]
-async fn test_split_surfaces_hot_postgres_abi_decode_error() {
+async fn test_hex_shaped_string_filter_matches_both_tiers() {
+    let Some((ch, db, engine)) = setup_tiered_store().await else {
+        return;
+    };
+
+    let name = "0x385193793fe875cd9f2341409563932023fb4fab";
+    let signature = EventSignature::parse(STRING_EVENT).expect("event signature");
+    let logs: Vec<_> = [9, 15]
+        .into_iter()
+        .map(|n| {
+            let mut log = make_log(n, Utc::now(), Some(signature.topic0.to_vec()));
+            log.data = abi_string_data(name);
+            log
+        })
+        .collect();
+    let sink = ClickHouseSink::new(&ch.url, CH_DB, None, None).expect("CH sink");
+    sink.write_logs(&logs).await.expect("CH logs");
+    write_logs(&db.pool, &logs[1..]).await.expect("PG logs");
+
+    let sql = format!(
+        "SELECT block_num, name FROM TokenCreated WHERE name = '{name}' ORDER BY block_num DESC LIMIT 10"
+    );
+    let result = execute_query_tiered(
+        &db.pool,
+        Some(&engine),
+        CHAIN_ID,
+        &sql,
+        &[STRING_EVENT],
+        &QueryOptions {
+            timeout_ms: 10_000,
+            limit: 100,
+        },
+    )
+    .await
+    .expect("tiered query");
+
+    let nums: Vec<i64> = result
+        .rows
+        .iter()
+        .map(|r| r[0].as_i64().expect("block_num is an integer"))
+        .collect();
+    assert_eq!(nums, vec![15, 9]);
+    assert_eq!(result.rows[0][1].as_str(), Some(name));
+}
+
+/// A decoded event parameter named like a block column is not a block
+/// bound: the query must still read archived events.
+#[tokio::test]
+#[serial(db)]
+async fn test_event_param_named_num_is_not_a_block_bound() {
+    let Some((ch, db, engine)) = setup_tiered_store().await else {
+        return;
+    };
+
+    const PING: &str = "Ping(uint256 num)";
+    let signature = EventSignature::parse(PING).expect("event signature");
+    let logs: Vec<_> = [9, 15]
+        .into_iter()
+        .map(|n| {
+            let mut log = make_log(n, Utc::now(), Some(signature.topic0.to_vec()));
+            let mut data = vec![0; 32];
+            data[31] = 100;
+            log.data = data;
+            log
+        })
+        .collect();
+    let sink = ClickHouseSink::new(&ch.url, CH_DB, None, None).expect("CH sink");
+    sink.write_logs(&logs).await.expect("CH logs");
+    write_logs(&db.pool, &logs[1..]).await.expect("PG logs");
+
+    // DISTINCT keeps it off the split; the bound is on the decoded param.
+    let result = execute_query_tiered(
+        &db.pool,
+        Some(&engine),
+        CHAIN_ID,
+        "SELECT DISTINCT block_num FROM Ping WHERE num >= 50 ORDER BY block_num",
+        &[PING],
+        &QueryOptions {
+            timeout_ms: 10_000,
+            limit: 100,
+        },
+    )
+    .await
+    .expect("tiered query");
+
+    let nums: Vec<i64> = result
+        .rows
+        .iter()
+        .map(|r| r[0].as_i64().expect("block_num is an integer"))
+        .collect();
+    assert_eq!(nums, vec![9, 15]);
+}
+
+/// Malformed ABI data in the hot arm decodes to NULL instead of failing the
+/// split query (ClickHouse would return the raw bytes).
+#[tokio::test]
+#[serial(db)]
+async fn test_split_hot_arm_decodes_malformed_abi_string_to_null() {
     let Some((ch, db, engine)) = setup_tiered_store().await else {
         return;
     };
@@ -222,7 +328,7 @@ async fn test_split_surfaces_hot_postgres_abi_decode_error() {
         .expect("ClickHouse accepts malformed UTF-8 bytes");
     assert_eq!(cold.row_count, 1);
 
-    let err = execute_query_tiered(
+    let result = execute_query_tiered(
         &db.pool,
         Some(&engine),
         CHAIN_ID,
@@ -234,12 +340,10 @@ async fn test_split_surfaces_hot_postgres_abi_decode_error() {
         },
     )
     .await
-    .expect_err("PostgreSQL ABI decoding error must surface");
-
-    let message = err.to_string();
-    assert!(
-        message.contains("invalid byte sequence") && message.contains("22021"),
-        "expected PostgreSQL UTF-8 decoding error, got: {message:?}"
+    .expect("malformed ABI string must not fail the query");
+    assert_eq!(
+        result.rows,
+        vec![vec![serde_json::json!(20), serde_json::Value::Null]]
     );
 }
 
@@ -301,6 +405,54 @@ async fn test_degraded_split_preserves_null_selector() {
     );
     assert_eq!(rows[1].0, 19);
     assert_eq!(rows[1].1.as_str(), Some("0xdddddddd"));
+}
+
+/// The boundary block is the last cold block: a split-ineligible query whose
+/// lower bound includes it must read the archive, not hot-only PostgreSQL.
+#[tokio::test]
+#[serial(db)]
+async fn test_bound_at_boundary_block_reads_archive() {
+    let Some((_ch, db, engine)) = setup_tiered_store().await else {
+        return;
+    };
+
+    let base_ts = Utc::now() - Duration::seconds(30);
+    let hot: Vec<_> = (11..=20)
+        .map(|n| make_block(n, base_ts + Duration::seconds(n)))
+        .collect();
+    write_blocks(&db.pool, &hot).await.expect("PG blocks");
+
+    for (sql, expected) in [
+        (
+            "SELECT DISTINCT num FROM blocks WHERE num >= 10 ORDER BY num LIMIT 3",
+            vec![10, 11, 12],
+        ),
+        ("SELECT DISTINCT num FROM blocks WHERE num = 10", vec![10]),
+        (
+            "SELECT DISTINCT num FROM blocks WHERE num IN (10, 11) ORDER BY num",
+            vec![10, 11],
+        ),
+    ] {
+        let result = execute_query_tiered(
+            &db.pool,
+            Some(&engine),
+            CHAIN_ID,
+            sql,
+            &[],
+            &QueryOptions {
+                timeout_ms: 10_000,
+                limit: 100,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+        let nums: Vec<i64> = result
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().expect("num is an integer"))
+            .collect();
+        assert_eq!(nums, expected, "{sql}");
+    }
 }
 
 /// ClickHouse rejects backslashes in quoted identifiers, so a split query

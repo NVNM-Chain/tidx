@@ -8,12 +8,30 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 
-use super::{ApiError, AppState};
+use super::{ADMIN_MUTATION_HEADER, ApiError, AppState};
+use crate::clickhouse::QueryResult;
 use crate::query::{
-    EventSignature, apply_event_signature_ctes_clickhouse, validate_clickhouse_query,
+    EventSignature, apply_event_signature_ctes_clickhouse, convert_timestamp_literals_clickhouse,
+    validate_clickhouse_query,
 };
 
-const ADMIN_MUTATION_HEADER: &str = "x-tidx-admin";
+/// Prepare a view's SELECT body once, the way a ClickHouse query is prepared
+/// (timestamp literals, then event CTEs), so the table, the materialized view
+/// and the backfill all run the same body rather than each wrapper being
+/// converted on its own.
+fn prepare_view_sql(sql: &str, signature: Option<&str>) -> Result<String, ApiError> {
+    let signatures: Vec<&str> = signature.into_iter().collect();
+    let sql = convert_timestamp_literals_clickhouse(sql, &signatures);
+    let sql = if signatures.is_empty() {
+        sql
+    } else {
+        apply_event_signature_ctes_clickhouse(&sql, &signatures)
+            .map_err(|e| ApiError::BadRequest(format!("Invalid view SQL: {e}")))?
+    };
+    validate_clickhouse_query(&sql)
+        .map_err(|e| ApiError::BadRequest(format!("Unsafe view SQL: {e}")))?;
+    Ok(sql)
+}
 
 fn require_admin_mutation(
     headers: &HeaderMap,
@@ -88,8 +106,8 @@ fn forwarded_client_ip(headers: &HeaderMap, state: &AppState) -> Option<IpAddr> 
     client
 }
 
-/// Validate view name (alphanumeric + underscore only)
-fn is_valid_view_name(name: &str) -> bool {
+/// View names start with an ASCII letter and contain up to 64 letters, digits or underscores.
+pub fn is_valid_view_name(name: &str) -> bool {
     is_valid_identifier(name)
 }
 
@@ -306,15 +324,12 @@ pub async fn create_view(
     let order_by = req.order_by.join(", ");
 
     // If signature provided, generate event CTEs and merge them with any user CTEs.
-    let sql = if signature.is_some() {
-        let sig = req.signature.as_deref().expect("signature parsed above");
-        apply_event_signature_ctes_clickhouse(&req.sql, &[sig])
-            .map_err(|e| ApiError::BadRequest(format!("Invalid view SQL: {e}")))?
-    } else {
-        req.sql.clone()
-    };
-    validate_clickhouse_query(&sql)
-        .map_err(|e| ApiError::BadRequest(format!("Unsafe view SQL: {e}")))?;
+    let sql = prepare_view_sql(
+        &req.sql,
+        signature
+            .is_some()
+            .then(|| req.signature.as_deref().expect("signature parsed above")),
+    )?;
 
     // 1. Ensure database exists
     let create_db = format!("CREATE DATABASE IF NOT EXISTS {}", database);
@@ -329,7 +344,7 @@ pub async fn create_view(
         database, table_name, req.engine, order_by, sql
     );
     clickhouse
-        .query(&create_table, &[])
+        .execute_prepared(&create_table)
         .await
         .map_err(|e| ApiError::QueryError(format!("Failed to create table: {}", e)))?;
 
@@ -339,14 +354,14 @@ pub async fn create_view(
         database, mv_name, database, table_name, sql
     );
     clickhouse
-        .query(&create_mv, &[])
+        .execute_prepared(&create_mv)
         .await
         .map_err(|e| ApiError::QueryError(format!("Failed to create materialized view: {}", e)))?;
 
     // 4. Backfill existing data
     let backfill = format!("INSERT INTO {}.{} {}", database, table_name, sql);
     clickhouse
-        .query(&backfill, &[])
+        .execute_prepared(&backfill)
         .await
         .map_err(|e| ApiError::QueryError(format!("Failed to backfill: {}", e)))?;
 
@@ -357,13 +372,7 @@ pub async fn create_view(
         .await
         .map_err(|e| ApiError::QueryError(format!("Failed to get count: {}", e)))?;
 
-    let backfill_rows = count_result
-        .rows
-        .first()
-        .and_then(|r| r.first())
-        .and_then(|v| v.as_str())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
+    let backfill_rows = count_value(&count_result);
 
     Ok(Json(CreateViewResponse {
         ok: true,
@@ -485,13 +494,10 @@ pub async fn get_view(
 
     // Get row count
     let count_sql = format!("SELECT count() FROM {}.{}", database, name);
-    let count_result = clickhouse.query(&count_sql, &[]).await.ok();
-    let row_count = count_result
-        .and_then(|r| r.rows.first().cloned())
-        .and_then(|r| r.first().cloned())
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
+    let row_count = clickhouse
+        .query(&count_sql, &[])
+        .await
+        .map_or(0, |result| count_value(&result));
 
     Ok(Json(GetViewResponse {
         ok: true,
@@ -506,6 +512,18 @@ pub async fn get_view(
     }))
 }
 
+/// Value of a `SELECT count()` result, or 0 without one. ClickHouse sends the
+/// UInt64 as a JSON number or a quoted string, depending on
+/// `output_format_json_quote_64bit_integers`.
+fn count_value(result: &QueryResult) -> u64 {
+    result
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,6 +535,17 @@ mod tests {
     use tokio::sync::{RwLock, Semaphore};
 
     #[test]
+    fn view_sql_is_prepared_once_for_every_wrapper() {
+        let body = "SELECT '2026-07-09T03:30:42+00:00' AS label, count() AS n FROM blocks WHERE timestamp > '2026-07-09T03:30:42+00:00'";
+        let sql = prepare_view_sql(body, None).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT '2026-07-09T03:30:42+00:00' AS label, count() AS n FROM blocks WHERE timestamp > '2026-07-09 03:30:42'"
+        );
+        assert!(prepare_view_sql(&format!("{body}{}", " ".repeat(70_000)), None).is_err());
+    }
+
+    #[test]
     fn test_valid_view_name() {
         assert!(is_valid_view_name("token_balances"));
         assert!(is_valid_view_name("my_view_123"));
@@ -526,6 +555,16 @@ mod tests {
         assert!(!is_valid_view_name("123view")); // Starts with number
         assert!(!is_valid_view_name("my-view")); // Has hyphen
         assert!(!is_valid_view_name("my view")); // Has space
+    }
+
+    #[test]
+    fn test_count_value_accepts_both_integer_quoting_settings() {
+        for count in ["3", r#""3""#] {
+            let body =
+                format!(r#"{{"meta":[{{"name":"count()","type":"UInt64"}}],"data":[[{count}]]}}"#);
+            let result = crate::clickhouse::parse_query_response(&body).unwrap();
+            assert_eq!(count_value(&result), 3, "{body}");
+        }
     }
 
     fn test_state_with_trusted_localhost() -> AppState {
@@ -542,6 +581,8 @@ mod tests {
             trusted_cidrs: Arc::new(StdRwLock::new(trusted_cidrs)),
             query_permits: Arc::new(Semaphore::new(1)),
             max_live_connections: 20,
+            live_idle_timeout: std::time::Duration::from_secs(300),
+            live_max_duration: std::time::Duration::from_secs(3600),
         }
     }
 

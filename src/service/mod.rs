@@ -1,11 +1,14 @@
+mod numeric;
+
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use serde::Serialize;
 use sqlparser::dialect::GenericDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
+use std::sync::Arc;
 use std::task::Poll;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql, Type};
 
@@ -261,6 +264,12 @@ impl PostgresQuery {
         // Only replace hex values (40+ chars), not short '0x' prefixes used in concat()
         let sql = crate::query::convert_hex_literals_postgres(&sql);
 
+        // Check that the rewrites (LIMIT, hex literals) left nothing that
+        // PostgreSQL lexes differently from the validator. The full check ran
+        // above: the appended LIMIT comes from the caller's options and may
+        // exceed the cap on user-written limits.
+        crate::query::reject_postgres_lexer_mismatches(&sql)?;
+
         Ok(Self { sql })
     }
 
@@ -291,9 +300,7 @@ impl PostgresQuery {
 
 /// ClickHouse settings for public queries (native `engine=clickhouse` and the
 /// tiered cold arm): ISO timestamps for [`normalize_datetime_columns`].
-/// 64-bit+ integers keep ClickHouse's default quoting (exact strings;
-/// unquoted UInt256 would parse lossily as f64) — [`normalize_cold_result`]
-/// then converts per column type for the tiered cold arm.
+/// The shared response decoder preserves wide integers under either quoting setting.
 const CH_QUERY_SETTINGS: &[(&str, &str)] = &[
     ("date_time_output_format", "iso"),
     // No `final = 1`: reads match the native ClickHouse engine's semantics
@@ -357,9 +364,7 @@ fn normalize_datetime_columns(result: &mut crate::clickhouse::QueryResult) {
 ///
 /// - `Int64`/`UInt64`: quoted string → JSON number (PG int8 is a number);
 /// - `DateTime*`: see [`normalize_datetime_columns`];
-/// - `(U)Int128`/`(U)Int256`: PG NUMERIC parity — decimal string when the
-///   value fits [`rust_decimal::Decimal`], else NULL (PG's formatter nulls
-///   values past Decimal's 96-bit mantissa, see [`try_format_column_json`]);
+/// - Wider integers already have the exact decimal string used for PG NUMERIC.
 /// - `selector_null_cols` (projection indexes): '' → NULL, undoing the
 ///   ClickHouse sink's empty-string encoding of PG NULL selectors.
 fn normalize_cold_result(
@@ -380,12 +385,10 @@ fn normalize_cold_result(
         enum Kind {
             Int64,
             UInt64,
-            BigNum,
         }
         let kind = match ch_base_type(ty) {
             "Int64" => Kind::Int64,
             "UInt64" => Kind::UInt64,
-            "Int128" | "UInt128" | "Int256" | "UInt256" => Kind::BigNum,
             _ => continue,
         };
         for row in &mut result.rows {
@@ -403,12 +406,6 @@ fn normalize_cold_result(
                     if let Ok(v) = s.parse::<u64>() {
                         *cell = serde_json::Value::Number(v.into());
                     }
-                }
-                Kind::BigNum => {
-                    *cell = match s.parse::<rust_decimal::Decimal>() {
-                        Ok(v) => serde_json::Value::String(v.to_string()),
-                        Err(_) => serde_json::Value::Null,
-                    };
                 }
             }
         }
@@ -458,6 +455,21 @@ pub async fn execute_query_tiered(
     signatures: &[&str],
     options: &QueryOptions,
 ) -> Result<QueryResult> {
+    with_request_deadline(
+        options,
+        execute_query_tiered_inner(pool, clickhouse, chain_id, sql, signatures, options),
+    )
+    .await
+}
+
+async fn execute_query_tiered_inner(
+    pool: &Pool,
+    clickhouse: Option<&crate::clickhouse::ClickHouseEngine>,
+    chain_id: u64,
+    sql: &str,
+    signatures: &[&str],
+    options: &QueryOptions,
+) -> Result<QueryResult> {
     // The keyword check, the split planner and the hot-window check parse the
     // raw input, partly on this worker: bound it before any of them runs.
     crate::query::check_event_signature_limits(sql, signatures)?;
@@ -478,7 +490,11 @@ pub async fn execute_query_tiered(
         boundary,
         boundary_ts,
         tip,
-    } = crate::db::tiered::fetch_prune_boundary(pool, chain_id).await?;
+    } = within_query_timeout(
+        options,
+        crate::db::tiered::fetch_prune_boundary(pool, chain_id),
+    )
+    .await?;
     if boundary <= 0 {
         // Nothing pruned yet: full history is hot in PostgreSQL.
         let mut result = execute_query_postgres(pool, sql, signatures, options).await?;
@@ -492,7 +508,7 @@ pub async fn execute_query_tiered(
     {
         Some(result) => Ok(result),
         None => {
-            let hot = crate::query::hot_window_confinement(sql, boundary, boundary_ts);
+            let hot = crate::query::hot_window_confinement(sql, boundary, boundary_ts, signatures);
             let hot_on_pg = match &hot {
                 Some(hw) => clickhouse.is_none() || !hot_query_prefers_clickhouse(hw, tip),
                 None => false,
@@ -663,16 +679,30 @@ async fn try_execute_tiered_split(
             timeout_ms,
             limit: options.limit,
         };
-        let (cold, hot) = tokio::join!(
-            ch.query_user_with_settings(
-                &cold_sql,
-                signatures,
-                timeout_ms,
-                eff_limit.max(1),
-                CH_QUERY_SETTINGS,
-            ),
-            execute_query_postgres(pool, &hot_sql, signatures, &hot_options),
+        let cold_query = ch.query_user_with_settings(
+            &cold_sql,
+            signatures,
+            timeout_ms,
+            eff_limit.max(1),
+            CH_QUERY_SETTINGS,
         );
+        let hot_query = reserve_for_degrade(execute_query_postgres(
+            pool,
+            &hot_sql,
+            signatures,
+            &hot_options,
+        ));
+        let (mut cold_query, mut hot_query) = (Box::pin(cold_query), Box::pin(hot_query));
+        // Handle the hot arm as soon as it settles, so a hot failure degrades
+        // to the archive at once instead of first waiting out the cold arm.
+        let cold_done = tokio::select! {
+            hot = &mut hot_query => Err(hot),
+            cold = &mut cold_query => Ok(cold),
+        };
+        let (cold, hot) = match cold_done {
+            Ok(cold) => (Some(cold), hot_query.await),
+            Err(hot) => (None, hot),
+        };
         let hot = match hot {
             Ok(hot) => hot,
             Err(e) if is_retryable_hot_postgres_failure(&e) => {
@@ -690,13 +720,24 @@ async fn try_execute_tiered_split(
             }
             Err(e) => return Err(e),
         };
+        let cold = match cold {
+            Some(cold) => cold,
+            None => cold_query.await,
+        };
         let mut cold_raw = cold?;
         normalize_cold_result(&mut cold_raw, &plan.selector_null_cols);
         (hot, cold_raw.into())
     } else {
         // Descending or unordered: hot (PostgreSQL) rows first.
         let hot_sql = plan.arm_sql(true, boundary, Some(eff_limit.max(0)));
-        let hot = match execute_query_postgres(pool, &hot_sql, signatures, options).await {
+        let hot_query = execute_query_postgres(pool, &hot_sql, signatures, options);
+        // Only hold back time for the archive fallback when one can run.
+        let hot_result = if clickhouse.is_some() {
+            reserve_for_degrade(hot_query).await
+        } else {
+            hot_query.await
+        };
+        let hot = match hot_result {
             Ok(hot) => hot,
             Err(e) if is_retryable_hot_postgres_failure(&e) => {
                 let Some(ch) = clickhouse else {
@@ -813,10 +854,20 @@ async fn degrade_split_to_clickhouse(
     start: Instant,
 ) -> Result<QueryResult> {
     tracing::warn!(target: "tidx::query", error = %hot_err, "tiered: hot arm failed; degrading split query to the clickhouse archive");
-    let timeout_ms = options
+    let mut timeout_ms = options
         .timeout_ms
         .saturating_sub(start.elapsed().as_millis() as u64)
         .max(TIERED_COLD_MIN_TIMEOUT_MS);
+    // The archive query stays within the request's shared deadline: once it
+    // has passed, the request times out instead of starting a fresh query.
+    if let Ok(remaining) = REQUEST_DEADLINE
+        .try_with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+    {
+        if remaining.is_zero() {
+            return Err(hot_err);
+        }
+        timeout_ms = timeout_ms.min((remaining.as_millis() as u64).max(1));
+    }
     let mut raw = ch
         .query_user_with_settings(
             sql,
@@ -926,9 +977,22 @@ pub async fn execute_query_postgres_via_clickhouse(
     signatures: &[&str],
     options: &QueryOptions,
 ) -> Result<QueryResult> {
+    with_request_deadline(
+        options,
+        execute_query_postgres_via_clickhouse_inner(pool, sql, signatures, options),
+    )
+    .await
+}
+
+async fn execute_query_postgres_via_clickhouse_inner(
+    pool: &Pool,
+    sql: &str,
+    signatures: &[&str],
+    options: &QueryOptions,
+) -> Result<QueryResult> {
     // Without the ch.* schema, bare table names would silently resolve to
     // public.* (plain PostgreSQL) — refuse instead.
-    if !crate::db::tiered::is_bootstrapped(pool).await? {
+    if !within_query_timeout(options, crate::db::tiered::is_bootstrapped(pool)).await? {
         return Err(anyhow!(
             "postgres-via-clickhouse requires tiered storage (ch.* foreign tables); enable tiered mode for this chain"
         ));
@@ -939,7 +1003,10 @@ pub async fn execute_query_postgres_via_clickhouse(
     let sql = prepare_blocking(sql, signatures, move |sql, signatures| {
         let sql = apply_event_signature_ctes_tiered(sql, signatures)?;
         validate_query(&sql)?;
-        Ok(append_limit_if_missing(&sql, limit))
+        // Check the text that runs after the LIMIT rewrite, too.
+        let sql = append_limit_if_missing(&sql, limit);
+        crate::query::reject_postgres_lexer_mismatches(&sql)?;
+        Ok(sql)
     })
     .await?;
 
@@ -996,6 +1063,170 @@ fn set_config_statement(settings: &[(&str, &str)]) -> String {
     format!("SELECT {}", calls.join(", "))
 }
 
+tokio::task_local! {
+    // Snapshot this before dispatch: a dropped request can outlive its task-local scope.
+    pub(crate) static QUERY_PERMIT: Arc<tokio::sync::OwnedSemaphorePermit>;
+}
+
+/// Keep the checkout and the API permit together until the statement is done.
+/// During prepare we may also have a named statement without a driver handle.
+struct QueryConnection {
+    client: Option<deadpool_postgres::Client>,
+    permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    runtime: Option<tokio::runtime::Handle>,
+    preparing: bool,
+}
+
+impl QueryConnection {
+    fn cleanup(&mut self) -> QueryConnectionCleanup {
+        QueryConnectionCleanup {
+            client: self.client.take(),
+            _permit: self.permit.take(),
+        }
+    }
+}
+
+impl Drop for QueryConnection {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take()
+            && self.client.is_some()
+        {
+            let started = tokio::time::Instant::now();
+            let reusable = !self.preparing;
+            runtime.spawn(self.cleanup().drain(started, reusable));
+        }
+    }
+}
+
+/// Retire the session unless cleanup positively confirms it can be reused.
+struct QueryConnectionCleanup {
+    client: Option<deadpool_postgres::Client>,
+    _permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+}
+
+impl QueryConnectionCleanup {
+    async fn verify_reuse(mut self, sql: String, started: tokio::time::Instant) {
+        let client = self.client.as_ref().expect("checked-out client");
+        let params: &[(&(dyn ToSql + Sync), Type)] = &[(&sql, Type::TEXT)];
+        let check = client.query_typed_one(
+            "SELECT NOT EXISTS (SELECT FROM pg_catalog.pg_prepared_statements WHERE statement = $1)",
+            params,
+        );
+        let deadline = started + crate::db::POOL_RECYCLE_TIMEOUT;
+        if let Ok(Ok(row)) = tokio::time::timeout_at(deadline, check).await
+            && row.try_get(0).unwrap_or(false)
+        {
+            // Confirmed clean. Dropping the checkout returns it to the pool.
+            drop(self.client.take());
+        } else {
+            self.drain(started, false).await;
+        }
+    }
+
+    async fn drain(mut self, started: tokio::time::Instant, reusable: bool) {
+        // Even the plain PostgreSQL route can read foreign tables. Cancelling
+        // during a pg_clickhouse scan can crash PostgreSQL. Instead, wait for
+        // ReadyForQuery after the queued rollback, keeping the permit and slot.
+        let client = self.client.as_ref().expect("checked-out client");
+        match wait_for_query_drain(started, client.batch_execute("")).await {
+            Ok(Ok(())) if reusable => drop(self.client.take()),
+            // An interrupted prepare may have leaked a named statement.
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::debug!(%error, "could not drain PostgreSQL connection"),
+            Err(_) => {
+                tracing::warn!("retiring unresponsive PostgreSQL connection after drain deadline");
+            }
+        }
+    }
+}
+
+async fn wait_for_query_drain<F: Future>(
+    started: tokio::time::Instant,
+    drain: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    // A proxy can keep TCP alive without delivering protocol replies.
+    // Retire the connection after the 60s server limit plus 10s grace.
+    tokio::time::timeout_at(started + Duration::from_secs(70), drain).await
+}
+
+impl Drop for QueryConnectionCleanup {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            drop(deadpool_postgres::Client::take(client));
+        }
+    }
+}
+
+tokio::task_local! {
+    /// One deadline for every pre-query step of a request that takes
+    /// several (tiered, postgres-via-clickhouse), so their waits share one
+    /// `timeout_ms` budget instead of each getting a fresh one.
+    static REQUEST_DEADLINE: tokio::time::Instant;
+}
+
+/// Run `fut` with a shared deadline `timeout_ms` from now for its
+/// [`within_query_timeout`] steps.
+async fn with_request_deadline<T>(
+    options: &QueryOptions,
+    fut: impl std::future::Future<Output = T>,
+) -> T {
+    let own = tokio::time::Instant::now() + std::time::Duration::from_millis(options.timeout_ms);
+    // A nested call (e.g. a pg_clickhouse fallback) keeps the outer
+    // request's earlier deadline.
+    let deadline = REQUEST_DEADLINE
+        .try_with(|shared| (*shared).min(own))
+        .unwrap_or(own);
+    // Boxed: the wrapped query futures are large, and the scope would
+    // otherwise inline them into every caller's future.
+    REQUEST_DEADLINE.scope(deadline, Box::pin(fut)).await
+}
+
+/// Run a split's hot arm with its pool waits ending before the request's
+/// shared deadline, so a busy pool still leaves the archive fallback time to
+/// run. The reserve is `TIERED_COLD_MIN_TIMEOUT_MS`, or half the time left
+/// when that is shorter, so short request budgets still give the hot arm a
+/// chance to run.
+async fn reserve_for_degrade<T>(fut: impl std::future::Future<Output = T>) -> T {
+    match REQUEST_DEADLINE.try_with(|deadline| *deadline) {
+        Ok(deadline) => {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let reserve =
+                std::time::Duration::from_millis(TIERED_COLD_MIN_TIMEOUT_MS).min(remaining / 2);
+            REQUEST_DEADLINE
+                .scope(deadline - reserve, Box::pin(fut))
+                .await
+        }
+        Err(_) => fut.await,
+    }
+}
+
+/// Runs a step that checks out a pooled connection before the query itself,
+/// giving up when the query's timeout runs out first, or the request's shared
+/// deadline when one is set. That is reported as a
+/// busy pool with the "Query timeout" message the API maps to 408.
+async fn within_query_timeout<T>(
+    options: &QueryOptions,
+    step: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let own = tokio::time::Instant::now() + std::time::Duration::from_millis(options.timeout_ms);
+    let deadline = REQUEST_DEADLINE
+        .try_with(|shared| (*shared).min(own))
+        .unwrap_or(own);
+    let timed_out = || {
+        Err(anyhow::Error::new(PostgresQueryFailure::Unavailable {
+            message: "Query timeout".to_string(),
+        }))
+    };
+    // Already past the deadline: don't start the step at all, so a pool
+    // checkout never takes a connection only to drop it mid-recycle.
+    if deadline <= tokio::time::Instant::now() {
+        return timed_out();
+    }
+    tokio::time::timeout_at(deadline, step)
+        .await
+        .unwrap_or_else(|_| timed_out())
+}
+
 /// Run prepared SQL on PostgreSQL and stream the result rows into a
 /// [`QueryResult`]. `params` are bound to the query's `$n` placeholders, and
 /// `session_setup` statements (e.g. `SET LOCAL …`) run inside the
@@ -1010,12 +1241,30 @@ async fn run_pg_query(
     engine: &str,
 ) -> Result<QueryResult> {
     let sql = bound_row_size(sql)?;
-    let mut conn = pool.get().await.map_err(|e| {
-        anyhow::Error::new(PostgresQueryFailure::Unavailable {
-            message: e.to_string(),
+    // Waiting for a pooled connection is bounded by the query's timeout too.
+    // Running out of it there is a busy pool, like a pool wait timeout: the
+    // tiered route still falls back, and the API reports the timeout.
+    let client = within_query_timeout(options, async {
+        pool.get().await.map_err(|e| {
+            anyhow::Error::new(PostgresQueryFailure::Unavailable {
+                message: e.to_string(),
+            })
         })
-    })?;
-    let tx = conn.transaction().await.map_err(classify_postgres_error)?;
+    })
+    .await?;
+    let mut conn = QueryConnection {
+        client: Some(client),
+        permit: QUERY_PERMIT.try_with(Arc::clone).ok(),
+        runtime: None,
+        preparing: false,
+    };
+    let tx = conn
+        .client
+        .as_mut()
+        .expect("checked-out client")
+        .transaction()
+        .await
+        .map_err(classify_postgres_error)?;
 
     let mut setup = format!("SET LOCAL statement_timeout = {}", options.timeout_ms);
     // Transaction-local settings whose values vary per request, such as the
@@ -1059,6 +1308,8 @@ async fn run_pg_query(
         futures::pin_mut!(setup, set_config, prepare);
         let setup_sent = futures::poll!(setup.as_mut());
         let set_config_sent = futures::poll!(set_config.as_mut());
+        conn.runtime = Some(tokio::runtime::Handle::current());
+        conn.preparing = true;
         let prepare_sent = futures::poll!(prepare.as_mut());
         match setup_sent {
             Poll::Ready(result) => result?,
@@ -1072,6 +1323,7 @@ async fn run_pg_query(
             Poll::Ready(result) => result?,
             Poll::Pending => prepare.await?,
         };
+        conn.preparing = false;
         let columns: Vec<String> = statement
             .columns()
             .iter()
@@ -1122,12 +1374,29 @@ async fn run_pg_query(
             result
         }
         Ok(Err(e)) => {
+            // Report the query error immediately. The pool's reuse check has
+            // its own budget and keeps the checkout until it is safe to reuse.
+            if e.downcast_ref::<tokio_postgres::Error>()
+                .is_some_and(|e| e.as_db_error().is_some())
+            {
+                if !conn.preparing {
+                    // PostgreSQL itself finished the statement with an error.
+                    // No cancellation or session retirement is needed.
+                    conn.runtime = None;
+                    return Err(classify_query_execution_error(e));
+                }
+                // Dropping the transaction queues ROLLBACK before the check.
+                drop(tx);
+                let cleanup = conn.cleanup();
+                tokio::spawn(cleanup.verify_reuse(sql, tokio::time::Instant::now()));
+            }
             return Err(classify_query_execution_error(e));
         }
         Err(_) => return Err(PostgresQueryFailure::Timeout.into()),
     };
 
     tx.commit().await.map_err(classify_postgres_error)?;
+    conn.runtime = None;
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     let row_count = result_rows.len();
@@ -1257,17 +1526,10 @@ fn try_format_column_json(row: &tokio_postgres::Row, idx: usize) -> Result<serde
             .map_or(serde_json::Value::Null, |v| {
                 serde_json::Value::Number(v.into())
             }),
-        Type::NUMERIC => {
-            // rust_decimal::Decimal panics (not errors) for values exceeding its
-            // 96-bit mantissa (~28 digits). Postgres NUMERIC is arbitrary precision
-            // (e.g. abi_uint() on uint256 = 78 digits), so catch the panic.
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                row.try_get::<_, Option<rust_decimal::Decimal>>(idx)
-            })) {
-                Ok(Ok(Some(v))) => serde_json::Value::String(v.to_string()),
-                _ => serde_json::Value::Null,
-            }
-        }
+        Type::NUMERIC => row
+            .try_get::<_, Option<numeric::PgNumericText>>(idx)?
+            .and_then(|v| v.0)
+            .map_or(serde_json::Value::Null, serde_json::Value::String),
         // Widen via the shortest decimal so 1.1::float4 is 1.1, as PostgreSQL
         // prints it, rather than 1.100000023841858.
         Type::FLOAT4 => row
@@ -1416,7 +1678,7 @@ fn is_retryable_hot_postgres_failure(error: &anyhow::Error) -> bool {
 ///
 /// Removes file paths, internal schema details, and other sensitive info
 /// while preserving useful error context for debugging.
-fn sanitize_db_error(error: &str) -> String {
+pub(crate) fn sanitize_db_error(error: &str) -> String {
     // Truncate very long errors on a char boundary (byte 500 may split a
     // multi-byte character).
     let error = if error.len() > 500 {
@@ -1547,6 +1809,156 @@ mod tests {
     use insta::assert_snapshot;
     use serde_json::{Value as J, json};
 
+    #[tokio::test(start_paused = true)]
+    async fn split_does_not_degrade_past_the_request_deadline() {
+        let config = crate::config::ClickHouseConfig {
+            enabled: true,
+            url: "http://127.0.0.1:1".to_string(),
+            database: Some("default".to_string()),
+            ..Default::default()
+        };
+        let ch = crate::clickhouse::ClickHouseEngine::new(&config, 4217).unwrap();
+        let options = QueryOptions {
+            timeout_ms: 1_000,
+            ..QueryOptions::default()
+        };
+        let err = with_request_deadline(&options, async {
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            degrade_split_to_clickhouse(
+                &ch,
+                "SELECT 1",
+                &[],
+                &[],
+                anyhow!("Query timeout"),
+                &options,
+                Instant::now(),
+            )
+            .await
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "Query timeout");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hot_arm_pool_wait_leaves_time_for_the_archive_fallback() {
+        let options = QueryOptions {
+            timeout_ms: 1_000,
+            ..QueryOptions::default()
+        };
+        let remaining = with_request_deadline(&options, async {
+            let waited = reserve_for_degrade(within_query_timeout(&options, async {
+                std::future::pending::<Result<()>>().await
+            }))
+            .await;
+            assert!(waited.is_err());
+            REQUEST_DEADLINE
+                .with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+        })
+        .await;
+        assert_eq!(
+            remaining,
+            std::time::Duration::from_millis(TIERED_COLD_MIN_TIMEOUT_MS)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hot_arm_keeps_half_of_a_short_request_budget() {
+        let options = QueryOptions {
+            timeout_ms: 200,
+            ..QueryOptions::default()
+        };
+        let (ran, remaining) = with_request_deadline(&options, async {
+            let ran = reserve_for_degrade(within_query_timeout(&options, async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                Ok(())
+            }))
+            .await;
+            let waited = reserve_for_degrade(within_query_timeout(&options, async {
+                std::future::pending::<Result<()>>().await
+            }))
+            .await;
+            assert!(waited.is_err());
+            let remaining = REQUEST_DEADLINE
+                .with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
+            (ran, remaining)
+        })
+        .await;
+        assert!(ran.is_ok());
+        assert_eq!(remaining, std::time::Duration::from_millis(75));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_request_deadline_skips_the_step() {
+        let options = QueryOptions {
+            timeout_ms: 1_000,
+            ..QueryOptions::default()
+        };
+        let polled = std::sync::atomic::AtomicBool::new(false);
+        let result = with_request_deadline(&options, async {
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            within_query_timeout(&options, async {
+                polled.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a test PostgreSQL instance"]
+    async fn fdw_timeout_keeps_permit_until_statement_finishes() {
+        // Exercise the FDW timeout policy on a real backend without requiring
+        // pg_clickhouse: PostgreSQL's deadline exceeds the client's by 5s.
+        let pool = crate::db::connect_pool(&std::env::var("DATABASE_URL").unwrap(), 2)
+            .await
+            .unwrap();
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::new(permits.clone().acquire_owned().await.unwrap());
+        let options = QueryOptions {
+            timeout_ms: 100,
+            limit: 1,
+        };
+        let result = QUERY_PERMIT
+            .scope(
+                permit,
+                run_pg_query(
+                    &pool,
+                    "SELECT 1 FROM pg_sleep(1)",
+                    &[],
+                    &options,
+                    &["SET LOCAL statement_timeout = 5100"],
+                    &[],
+                    "postgres-via-clickhouse",
+                ),
+            )
+            .await;
+        assert_eq!(result.unwrap_err().to_string(), "Query timeout");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), permits.acquire())
+                .await
+                .is_err()
+        );
+        let _next = tokio::time::timeout(Duration::from_secs(3), permits.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pool.status().available, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_query_drain_is_bounded() {
+        let drain = wait_for_query_drain(tokio::time::Instant::now(), std::future::pending::<()>());
+        tokio::pin!(drain);
+        tokio::time::advance(Duration::from_secs(69)).await;
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(futures::poll!(drain), Poll::Ready(Err(_))));
+    }
+
     // ========================================================================
     // Tiered cold-arm normalization
     // ========================================================================
@@ -1591,10 +2003,11 @@ mod tests {
         assert_eq!(r.rows[0][2], json!(18_446_744_073_709_551_615_u64));
         // RFC 3339 in UTC, matching PG timestamptz serialization.
         assert_eq!(r.rows[0][3], json!("2025-06-01T12:30:45.123+00:00"));
-        // Fits rust_decimal: decimal string, like PG NUMERIC.
         assert_eq!(r.rows[0][4], json!("1000000000000000000"));
-        // Exceeds Decimal's 96-bit mantissa: NULL, matching PG's formatter.
-        assert_eq!(r.rows[0][5], J::Null);
+        assert_eq!(
+            r.rows[0][5],
+            json!("115792089237316195423570985008687907853269984665640564039457584007913129639935")
+        );
     }
 
     #[test]
@@ -1841,6 +2254,36 @@ mod tests {
         let options = QueryOptions::default();
         assert_eq!(options.timeout_ms, 5000);
         assert_eq!(options.limit, 10000);
+    }
+
+    #[test]
+    fn test_postgres_query_validates_the_rewritten_sql() {
+        let options = QueryOptions::default();
+        let hash = format!("'0x{}'", "ab".repeat(32));
+        let query = PostgresQuery::new(
+            &format!("SELECT num FROM blocks WHERE hash = {hash}"),
+            &[],
+            &options,
+        )
+        .unwrap();
+        assert!(query.sql().contains("'\\xabab"), "{}", query.sql());
+        assert!(query.sql().ends_with("\nLIMIT 10000"), "{}", query.sql());
+        assert!(PostgresQuery::new("SELECT num FROM blocks -- c", &[], &options).is_err());
+
+        // The caller's limit may exceed the cap on limits users write.
+        let options = QueryOptions {
+            limit: HARD_LIMIT_MAX * 5,
+            ..QueryOptions::default()
+        };
+        let query = PostgresQuery::new("SELECT num FROM blocks", &[], &options).unwrap();
+        assert!(
+            query.sql().ends_with(
+                "
+LIMIT 50000"
+            ),
+            "{}",
+            query.sql()
+        );
     }
 
     #[test]
